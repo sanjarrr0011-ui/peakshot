@@ -9,7 +9,7 @@ extends RefCounted
 ## always start at spawn_a, defenders at spawn_b.
 
 static func list() -> Array[String]:
-	return ["Arena", "Yard", "Neon", "Towers"]
+	return ["Bazaar", "Arena", "Yard", "Neon", "Towers"]
 
 
 ## Every layout below is authored at 56 x 56 m and then enlarged by SCALE so 5v5 fits.
@@ -27,6 +27,8 @@ static func get_map(map_name: String) -> Dictionary:
 			m = _neon()
 		"Towers":
 			m = _towers()
+		"Bazaar":
+			return _bazaar()   # authored at full size, no enlarging / spawn shields
 		_:
 			m = _arena()
 	return _enlarge(m, SCALE)
@@ -371,4 +373,134 @@ static func _towers() -> Dictionary:
 			_deco(Vector3(0.0, 7.0, 0.0), Vector3(0.3, 2.0, 0.3), Color(0.5, 0.5, 0.55)),
 			_deco(Vector3(0.0, 8.1, 0.0), Vector3(0.5, 0.5, 0.5), Color(1.0, 0.3, 0.25), 2.5),
 		],
+	}
+
+
+# --- Bazaar: old clay town with lanes and chokepoints (tactical 5v5 map) -------
+## Authored as a 20 x 20 grid of 4 m cells (80 x 80 m). Row 0 is the north edge
+## (z = +40), column 0 the west edge (x = -40). Attackers start west (T), defenders
+## east (C). Three routes: long A (north, through double doors), mid (with doors
+## into the defender side, and branches to short A and to B), and the B tunnels (south).
+##   #  building          .  street         T / C  spawns
+##   a / b  bomb site     x  small crate     X      big crate stack
+##   D  door frame in a corridor running along x (thin walls: rifles shoot through)
+##   w  wooden plank wall (cover you can wallbang)
+const BAZAAR_GRID: Array[String] = [
+	"####################",
+	"##....D.....aaaaa###",
+	"##.##.D.#...aXaxa###",
+	"##.#######..aaaaa###",
+	"##.#######.#awaaa###",
+	"##.#######.####.####",
+	"##.#######.####.####",
+	"#TTT######.####.CCC#",
+	"#TTT...x.....D..CCC#",
+	"#TTT.........D..CCC#",
+	"#TTT######.####.CCC#",
+	"#TTT######.####.CCC#",
+	"##.#######.####.####",
+	"##.#######x####.####",
+	"##.#######.#bbbbb###",
+	"##.#######..bXbbb###",
+	"##.##.D.#...bxbwb###",
+	"##....D.....bbbbb###",
+	"####################",
+	"####################",
+]
+const CELL := 4.0
+
+
+static func _cell_center(r: int, c: int) -> Vector3:
+	return Vector3(-40.0 + CELL * c + CELL * 0.5, 0.0, 40.0 - CELL * r - CELL * 0.5)
+
+
+static func _bazaar() -> Dictionary:
+	var clay := Color(0.62, 0.47, 0.33)
+	var clay2 := Color(0.55, 0.40, 0.28)
+	var plaster := Color(0.70, 0.62, 0.50)
+	var wood := Color(0.42, 0.29, 0.17)
+	var tile := Color(0.15, 0.45, 0.62)   # blue glazed tiles, the town's accent
+	var boxes: Array = []
+	var details: Array = []
+	var grid := BAZAAR_GRID
+	for r in grid.size():
+		var row: String = grid[r]
+		var c := 0
+		while c < row.length():
+			var ch := row[c]
+			if ch == "#":
+				# Merge a run of buildings into one block; heights vary per block.
+				var start := c
+				while c < row.length() and row[c] == "#":
+					c += 1
+				var a := _cell_center(r, start)
+				var b := _cell_center(r, c - 1)
+				var h := 6.0 + float((r * 7 + start * 13) % 4)
+				var col := clay if (r + start) % 2 == 0 else clay2
+				boxes.append(_block((a.x + b.x) * 0.5, a.z, (c - start) * CELL, h, CELL, col))
+				# Roof parapet trim in plaster, and a tile band on taller blocks.
+				details.append(_deco(Vector3((a.x + b.x) * 0.5, h + 0.15, a.z), Vector3((c - start) * CELL + 0.2, 0.3, CELL + 0.2), plaster))
+				if h >= 8.0:
+					details.append(_deco(Vector3((a.x + b.x) * 0.5, h - 1.2, a.z), Vector3((c - start) * CELL + 0.06, 0.35, CELL + 0.06), tile, 0.4))
+				continue
+			var p := _cell_center(r, c)
+			match ch:
+				"x":
+					boxes.append(_block(p.x, p.z, 1.6, 1.3, 1.6, wood))
+				"X":
+					boxes.append(_block(p.x - 0.2, p.z + 0.1, 2.4, 1.3, 2.4, wood))
+					boxes.append(_box(Vector3(p.x + 0.1, 1.3 + 0.55, p.z - 0.1), Vector3(1.6, 1.1, 1.6), wood.darkened(0.15)))
+				"w":
+					boxes.append(_block(p.x, p.z, 3.2, 2.1, 0.25, wood.lightened(0.1)))
+				"D":
+					# Door frame across a corridor that runs along x: posts at the cell's
+					# north/south edges, a 2.4 m opening, and a lintel overhead.
+					var post := (CELL - 2.4) * 0.5
+					boxes.append(_box(Vector3(p.x, 1.75, p.z + 1.2 + post * 0.5), Vector3(0.3, 3.5, post), plaster))
+					boxes.append(_box(Vector3(p.x, 1.75, p.z - 1.2 - post * 0.5), Vector3(0.3, 3.5, post), plaster))
+					boxes.append(_box(Vector3(p.x, 3.1, p.z), Vector3(0.3, 0.8, 2.4), wood))
+					details.append(_deco(Vector3(p.x, 3.55, p.z), Vector3(0.5, 0.12, CELL), tile, 0.5))
+				"a", "b":
+					details.append(_deco(Vector3(p.x, 0.015, p.z), Vector3(CELL, 0.03, CELL), Color(0.75, 0.55, 0.30) if ch == "a" else Color(0.55, 0.45, 0.35)))
+			c += 1
+
+	var site_a := Vector3(18.0, 0.0, 28.0)
+	var site_b := Vector3(18.0, 0.0, -24.0)
+	# Painted site rings.
+	details.append(_deco(site_a + Vector3(0.0, 0.035, 0.0), Vector3(9.0, 0.02, 0.25), tile, 1.2))
+	details.append(_deco(site_b + Vector3(0.0, 0.035, 0.0), Vector3(9.0, 0.02, 0.25), tile, 1.2))
+	# Market awnings over the streets (no collision) and hanging lamps.
+	for awn: Vector3 in [Vector3(-22.0, 4.2, 34.0), Vector3(-2.0, 4.2, 4.0), Vector3(-30.0, 4.2, -20.0), Vector3(2.0, 4.2, -30.0)]:
+		details.append(_deco(awn, Vector3(5.0, 0.12, 3.6), Color(0.62, 0.20, 0.16)))
+
+	return {
+		"name": "Bazaar",
+		"description": "Old clay town: long A through doors, mid doors, B tunnels. Pick your lane.",
+		"bounds": 40.0,
+		"wall_height": 9.0,
+		"floor_color": Color(0.58, 0.50, 0.40),
+		"wall_color": clay2,
+		"accent": Color(1.0, 0.68, 0.38),
+		"spawn_a": Vector3(-30.0, 0.1, 0.0),
+		"spawn_b": Vector3(30.0, 0.1, 0.0),
+		"site_a": site_a,
+		"site_b": site_b,
+		"mid": Vector3(0.0, 0.0, 4.0),
+		# Where defenders set up (A, B, mid doors, second A, second B).
+		"defend_spots": [
+			Vector3(20.0, 0.0, 25.0), Vector3(18.0, 0.0, -24.0), Vector3(22.0, 0.0, 4.0),
+			Vector3(24.0, 0.0, 32.0), Vector3(24.0, 0.0, -28.0),
+		],
+		# Ways the attackers walk to each site (they split between them).
+		"routes": {
+			"A": [[Vector3(-30.0, 0.0, 34.0), Vector3(-2.0, 0.0, 34.0)], [Vector3(-6.0, 0.0, 4.0), Vector3(2.0, 0.0, 16.0)]],
+			"B": [[Vector3(-30.0, 0.0, -30.0), Vector3(-2.0, 0.0, -30.0)], [Vector3(-6.0, 0.0, 4.0), Vector3(2.0, 0.0, -10.0)]],
+		},
+		"lights": [
+			Vector3(-30.0, 5.0, 0.0), Vector3(30.0, 5.0, 0.0), Vector3(0.0, 5.0, 4.0),
+			Vector3(-20.0, 5.0, 34.0), Vector3(18.0, 5.0, 28.0), Vector3(-20.0, 5.0, -30.0),
+			Vector3(18.0, 5.0, -24.0), Vector3(2.0, 5.0, 18.0), Vector3(2.0, 5.0, -14.0),
+		],
+		"boxes": boxes,
+		"details": details,
 	}

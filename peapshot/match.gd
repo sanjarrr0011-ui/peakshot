@@ -104,6 +104,9 @@ var _kills := 0
 var _deaths := 0
 
 
+var _route_progress := {}   # Bot -> index of its next lane waypoint (Bomb mode)
+
+
 func _ready() -> void:
 	# The controller, HUD and menus keep running while paused; the 3D world freezes.
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -949,6 +952,7 @@ func _setup_bomb_round() -> void:
 	_clock = BOMB_ROUND_TIME
 	_bomb_timer = BOMB_TIMER
 	_attack_site = "A" if randf() < 0.5 else "B"
+	_route_progress.clear()
 	_assign_t = 0.0
 	if _bomb_node != null:
 		_bomb_node.visible = false
@@ -1178,7 +1182,8 @@ func _assign_bomb_goals() -> void:
 	var atk := _attack_team()
 	var site_c := _site_pos(_attack_site)
 	var a: Vector3 = current_map.get("spawn_a", Vector3(-25.0, 0.1, 0.0))
-	var mid := Vector3(0.0, 0.0, 0.0)
+	var mid: Vector3 = current_map.get("mid", Vector3.ZERO)
+	var routes: Array = (current_map.get("routes", {}) as Dictionary).get(_attack_site, [])
 	var attackers: Array[Bot] = []
 	var defenders: Array[Bot] = []
 	for b: Bot in bots:
@@ -1202,6 +1207,12 @@ func _assign_bomb_goals() -> void:
 		var b := attackers[i]
 		var off := Vector3(cos(float(i) * 2.1), 0.0, sin(float(i) * 2.1)) * 2.2
 		b.goal_look = mid + Vector3.UP * 1.5
+		# Walk the attacker's lane first (long / short / tunnels), then go to the site.
+		var wp := _next_waypoint(b, i, routes)
+		if _bomb_state != "planted" and b != fetcher and wp != Vector3.INF:
+			b.goal = wp
+			b.goal_action = ""
+			continue
 		if _bomb_state == "planted":
 			b.goal = _bomb_pos + off
 			b.goal_action = "hold"
@@ -1238,9 +1249,25 @@ func _assign_bomb_goals() -> void:
 			# 5v5: two on A, two on B, one anchoring mid (fewer bots fill A, B, mid first).
 			var sa := _site_pos("A")
 			var sb := _site_pos("B")
-			var spots := [sa, sb, mid + Vector3(6.0, 0.0, 0.0), sa + Vector3(3.0, 0.0, -2.0 * signf(sa.z)), sb + Vector3(3.0, 0.0, -2.0 * signf(sb.z))]
+			var spots: Array = current_map.get("defend_spots", [sa, sb, mid + Vector3(6.0, 0.0, 0.0), sa + Vector3(3.0, 0.0, -2.0 * signf(sa.z)), sb + Vector3(3.0, 0.0, -2.0 * signf(sb.z))])
 			b.goal = spots[i % spots.size()]
 			b.goal_action = "hold"
+
+
+## Next lane waypoint for attacker number `i`, or INF once the lane is walked.
+## Progress is kept per bot and reset every round.
+func _next_waypoint(b: Bot, i: int, routes: Array) -> Vector3:
+	if routes.is_empty():
+		return Vector3.INF
+	var route: Array = routes[i % routes.size()]
+	var idx: int = _route_progress.get(b, 0)
+	while idx < route.size():
+		var wp: Vector3 = route[idx]
+		if Vector2(b.global_position.x - wp.x, b.global_position.z - wp.z).length() > 3.0:
+			break
+		idx += 1
+	_route_progress[b] = idx
+	return route[idx] if idx < route.size() else Vector3.INF
 
 
 # --- Spectating (Bomb mode, after you die) -----------------------------------

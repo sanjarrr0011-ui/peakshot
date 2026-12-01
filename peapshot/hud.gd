@@ -128,7 +128,7 @@ func _build() -> void:
 	_objective.text = ""
 
 	_hint = _make_label(root, Vector2(240, 622), Vector2(800, 22), 13, HORIZONTAL_ALIGNMENT_CENTER)
-	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT or RMB aim  •  LMB shoot  •  1-7 weapons  •  R reload  •  Q quickswitch"
+	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT or RMB aim  •  LMB shoot  •  1-9 weapons  •  R reload  •  Q quickswitch"
 	_hint.modulate = Color(1, 1, 1, 0.55)
 
 	# Hitmarker: four diagonal ticks around the crosshair (white hit, gold headshot, red kill).
@@ -693,7 +693,7 @@ func set_mode(mode_name: String) -> void:
 	if _team_mode:
 		_enemy_label.remove_theme_color_override("font_color")
 	var extra := "  •  E plant/defuse" if mode_name == "Bomb" else ""
-	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT/RMB aim  •  LMB shoot  •  1-7 weapons  •  R reload" + extra
+	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT/RMB aim  •  LMB shoot  •  1-9 weapons  •  R reload" + extra
 
 
 func set_score_text(text: String) -> void:
