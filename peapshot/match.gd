@@ -27,10 +27,16 @@ const TDM_TIME := 300.0
 const RESPAWN_TIME := 2.5
 const SPAWN_PROTECT := 1.5
 
-const BOMB_WINS := 4
-const BOMB_HALF := 3
-const BOMB_ROUND_TIME := 90.0
-const BOMB_TIMER := 30.0
+const BOMB_WINS := 7          # first to 7 (max 12 rounds), sides swap after 6
+const BOMB_HALF := 6
+const BOMB_ROUND_TIME := 115.0
+const BOMB_TIMER := 40.0
+const BUY_FREEZE := 8.0       # freeze time at round start (buy menu open)
+const BUY_TIME := 20.0        # you can keep buying this long after the freeze
+const WIN_REWARD := 3250
+const LOSS_BASE := 1400
+const LOSS_STEP := 500
+const PLANT_BONUS := 800
 const PLANT_TIME := 3.0
 const DEFUSE_TIME := 5.0
 const SITE_RADIUS := 4.5
@@ -60,7 +66,7 @@ var enemy_profiles: Array[Dictionary] = []
 var state: int = State.MENU
 var score_player := 0              # the player's team
 var score_bot := 0                 # the enemy team
-var last_map := "Arena"
+var last_map := "Bazaar"
 
 var _timer := 0.0
 var _fight_banner_t := 0.0
@@ -105,6 +111,9 @@ var _deaths := 0
 
 
 var _route_progress := {}   # Bot -> index of its next lane waypoint (Bomb mode)
+var _buy_t := 0.0           # seconds of buy time left (Bomb mode)
+var _loss_streak := [0, 0]  # consecutive round losses per team (loss bonus)
+var _reset_econ := true     # next round starts from $800 pistols (match start / half time)
 
 
 func _ready() -> void:
@@ -208,6 +217,8 @@ func _input(event: InputEvent) -> void:
 		return
 	if get_tree().paused:
 		return
+	if hud.is_buy_open():
+		return  # clicks go to the buy menu buttons
 	if event is InputEventMouseButton and (event as InputEventMouseButton).pressed \
 			and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -394,6 +405,8 @@ func _start_match(map_name: String) -> void:
 	_match_done = false
 	_round_num = 0
 	_player_attacking = true
+	_reset_econ = true
+	_loss_streak = [0, 0]
 
 	Actor.Fx.splat_texture()  # build the blood texture now, not on the first hit
 	current_map = MapData.get_map(map_name)
@@ -410,6 +423,8 @@ func _start_match(map_name: String) -> void:
 	player.weapon_changed.connect(hud.set_weapon)
 	player.zoom_changed.connect(hud.set_zoom)
 	player.grenades_changed.connect(hud.set_grenades)
+	if not hud.buy_pressed.is_connected(_on_buy_pressed):
+		hud.buy_pressed.connect(_on_buy_pressed)
 	player.shot.connect(_on_player_shot)
 
 	var names: Array = Meta.OPP_NAMES.duplicate()
@@ -502,6 +517,16 @@ func _begin_round() -> void:
 	var counts := [0, 0]
 	var a: Vector3 = current_map.get("spawn_a", Vector3(-25.0, 0.1, 0.0))
 	var b: Vector3 = current_map.get("spawn_b", Vector3(25.0, 0.1, 0.0))
+	var eco := mode == "Bomb"
+	for act: Actor in actors:
+		act.eco_mode = eco
+		if eco:
+			if _reset_econ:
+				act.money = Actor.START_MONEY
+				act.keep_loadout = false
+			else:
+				act.keep_loadout = act.alive and _round_num > 0
+	_reset_econ = false
 	for act: Actor in actors:
 		var p := _spawn_point(act.team, counts[act.team])
 		counts[act.team] += 1
@@ -511,6 +536,7 @@ func _begin_round() -> void:
 		bb.goal = Vector3.INF
 		bb.goal_action = ""
 		bb.goal_look = Vector3.INF
+		bb.on_route = false
 		bb.set_bomb_carrier(false)
 	_respawn.clear()
 	_round_kills = 0
@@ -524,8 +550,12 @@ func _begin_round() -> void:
 	_stop_spectating()
 	if mode == "Bomb":
 		_setup_bomb_round()
+		for bb: Bot in bots:
+			bb.auto_buy()
+	_buy_t = BUY_FREEZE + BUY_TIME
+	hud.show_buy_menu(false)
 	_update_score_hud()
-	_timer = COUNTDOWN_TIME
+	_timer = BUY_FREEZE if mode == "Bomb" else COUNTDOWN_TIME
 	state = State.COUNTDOWN
 	hud.show_center(str(ceili(_timer)))
 
@@ -537,6 +567,7 @@ func _process(delta: float) -> void:
 		return  # round timers, bomb timer and respawns stop while paused
 	if player != null and is_instance_valid(player) and player.camera != null:
 		hud.set_spread(player.current_spread(), player.camera.fov)
+		_tick_buy(delta)
 
 	if _fight_banner_t > 0.0:
 		_fight_banner_t -= delta
@@ -783,6 +814,8 @@ func _on_actor_died(who: Actor) -> void:
 			if score_player >= TDM_KILLS or score_bot >= TDM_KILLS:
 				_finish_tdm()
 		"Bomb":
+			if killer != null and killer != who and killer.team != who.team:
+				killer.add_money(_kill_reward(who.last_weapon))
 			if who == _bomb_carrier and _bomb_state == "carried":
 				_drop_bomb(who.global_position)
 			if who == _defuser:
@@ -1094,6 +1127,7 @@ func _plant(c: Actor, site: String) -> void:
 	_plant_t = 0.0
 	_bomb_carrier = null
 	_bomb_state = "planted"
+	c.add_money(300)
 	_bomb_site = site
 	_bomb_timer = BOMB_TIMER
 	_bomb_pos = Vector3(c.global_position.x, c.global_position.y, c.global_position.z) - c.global_transform.basis.z * 0.6
@@ -1176,7 +1210,21 @@ func _round_end(winner: int, reason: String) -> void:
 	for act: Actor in actors:
 		act.busy = false
 		act.set_frozen(true)
+	# Economy: winners get the win reward, losers a loss bonus that grows with
+	# consecutive losses; attackers who planted get a bit extra even if they lost.
+	var loser := 1 - winner
+	_loss_streak[winner] = 0
+	_loss_streak[loser] = mini(int(_loss_streak[loser]) + 1, 5)
+	var atk := _attack_team()
+	for act: Actor in actors:
+		if act.team == winner:
+			act.add_money(WIN_REWARD)
+		else:
+			act.add_money(LOSS_BASE + LOSS_STEP * (int(_loss_streak[loser]) - 1))
+			if act.team == atk and (_bomb_state == "planted" or _bomb_state == "done"):
+				act.add_money(PLANT_BONUS)
 	if _round_num == BOMB_HALF and not _match_finished():
+		_reset_econ = true
 		_player_attacking = not _player_attacking
 		hud.set_objective(reason + "   ·   SWITCHING SIDES")
 	_update_score_hud()
@@ -1214,7 +1262,8 @@ func _assign_bomb_goals() -> void:
 		b.goal_look = mid + Vector3.UP * 1.5
 		# Walk the attacker's lane first (long / short / tunnels), then go to the site.
 		var wp := _next_waypoint(b, i, routes)
-		if _bomb_state != "planted" and b != fetcher and wp != Vector3.INF:
+		b.on_route = _bomb_state != "planted" and b != fetcher and wp != Vector3.INF
+		if b.on_route:
 			b.goal = wp
 			b.goal_action = ""
 			continue
@@ -1257,6 +1306,86 @@ func _assign_bomb_goals() -> void:
 			var spots: Array = current_map.get("defend_spots", [sa, sb, mid + Vector3(6.0, 0.0, 0.0), sa + Vector3(3.0, 0.0, -2.0 * signf(sa.z)), sb + Vector3(3.0, 0.0, -2.0 * signf(sb.z))])
 			b.goal = spots[i % spots.size()]
 			b.goal_action = "hold"
+
+
+# --- Buying ----------------------------------------------------------------------
+
+func _kill_reward(weapon_label: String) -> int:
+	match weapon_label:
+		"KNIFE": return 1500
+		"SHOTGUN": return 900
+		"SMG": return 600
+		"AWM": return 100
+	return 300
+
+
+func can_buy_now() -> bool:
+	if player == null or not player.alive:
+		return false
+	if state != State.COUNTDOWN and state != State.PLAYING:
+		return false
+	return mode != "Bomb" or _buy_t > 0.0
+
+
+## B: open / close the buy menu (mouse is freed while it is open).
+func toggle_buy_menu() -> void:
+	var open := not hud.is_buy_open() and can_buy_now()
+	hud.show_buy_menu(open)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if open else Input.MOUSE_MODE_CAPTURED
+	if open:
+		_refresh_buy()
+
+
+func _on_buy_pressed(item: String) -> void:
+	if not can_buy_now():
+		return
+	if player.buy(item, mode != "Bomb"):
+		Sounds.play("reload", 0.1, -6.0)
+	_refresh_buy()
+
+
+func _refresh_buy() -> void:
+	var free := mode != "Bomb"
+	var st := {}
+	for g: Array in HudScript.BUY_GROUPS:
+		for it: Array in g[1]:
+			var item: String = it[1]
+			if player.can_buy(item, free):
+				st[item] = "ok"
+			elif player.can_buy(item, true):
+				st[item] = "money"
+			else:
+				st[item] = "owned"
+	hud.refresh_buy(st)
+
+
+func _tick_buy(delta: float) -> void:
+	if state == State.COUNTDOWN or state == State.PLAYING:
+		_buy_t = maxf(_buy_t - delta, 0.0)
+	var can := can_buy_now()
+	if hud.is_buy_open():
+		if not can:
+			toggle_buy_menu()
+		else:
+			_refresh_buy()
+	if mode == "Bomb" and can:
+		hud.set_buy_hint("BUY TIME  %d s   ·   press B" % ceili(_buy_t))
+	elif mode != "Bomb" and can and state == State.COUNTDOWN:
+		hud.set_buy_hint("press B to pick your weapons")
+	else:
+		hud.set_buy_hint("")
+	# CS slot bar + money.
+	var p := player
+	var nade_name: String = Actor.Nade.NAMES[p.nade_sel] if p.has_nades() else ""
+	var names := [p.weapon_name_of(p.primary()), p.weapon_name_of(p.secondary()), "KNIFE", nade_name]
+	var active := 0
+	if p.weapon == Actor.W_KNIFE:
+		active = 2
+	elif p.weapon == Actor.W_NADE:
+		active = 3
+	elif Actor.SECONDARIES.has(p.weapon):
+		active = 1
+	hud.set_loadout(names, active, p.money, mode == "Bomb")
 
 
 ## Next lane waypoint for attacker number `i`, or INF once the lane is walked.

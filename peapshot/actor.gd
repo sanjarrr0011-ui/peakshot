@@ -45,6 +45,19 @@ const W_SCOUT := 6      # SSG 08: mobile sniper, 1-tap headshot
 const W_RIFLE := 7      # AK: auto rifle, 1-tap headshot, learnable spray
 const W_CARBINE := 8    # M4: faster, softer auto rifle
 const WEAPON_COUNT := 9
+const W_NADE := 9       # slot 4: holding a grenade (which one = nade_sel)
+
+# --- CS-style loadout: one primary, one pistol, the knife, grenades ----------
+const PRIMARIES := [W_RIFLE, W_CARBINE, W_AWM, W_SCOUT, W_SMG, W_SHOTGUN]
+const SECONDARIES := [W_GLOCK, W_DEAGLE]
+const PRICES := {
+	W_GLOCK: 200, W_DEAGLE: 700, W_SMG: 1250, W_SHOTGUN: 1100,
+	W_SCOUT: 1700, W_RIFLE: 2700, W_CARBINE: 3100, W_AWM: 4750,
+}
+const NADE_PRICES := [300, 200, 300]   # HE, flash, smoke
+const NADE_MAX := [1, 2, 1]
+const START_MONEY := 800
+const MAX_MONEY := 16000
 
 # AWM / AWP
 const AWM_MAG := 5
@@ -116,19 +129,11 @@ func hip_fov() -> float:
 
 const ZOOM_FOVS := {
 	W_AWM: [38.0, 16.0],
-	W_SCOUT: [35.0],
-	W_GLOCK: [58.0],
-	W_DEAGLE: [56.0],
-	W_SMG: [62.0],
-	W_SHOTGUN: [66.0],
+	W_SCOUT: [35.0, 15.0],
 }
 const ZOOM_SENS := {
 	W_AWM: [0.5, 0.25],
-	W_SCOUT: [0.5],
-	W_GLOCK: [0.82],
-	W_DEAGLE: [0.78],
-	W_SMG: [0.85],
-	W_SHOTGUN: [0.9],
+	W_SCOUT: [0.5, 0.25],
 }
 
 var hp: int = MAX_HP
@@ -178,6 +183,12 @@ var _self_rids: Array[RID] = []
 var _mag := {}
 var _reserve := {}
 var nades: Array[int] = [1, 2, 1]
+var nade_sel := 0
+var money := START_MONEY
+var eco_mode := false       # Bomb mode: spawn with knife + pistol and buy the rest
+var keep_loadout := false   # survived the round: keep the guns (ammo refilled)
+var preferred_primary := -1 # what the full kit hands out (no-economy modes)
+signal loadout_changed
 var blind_t := 0.0                 # seconds left of being flashed
 var blind_strength := 0.0
 var _throw_cd := 0.0
@@ -216,10 +227,128 @@ func is_running() -> bool:
 		and Vector2(velocity.x, velocity.z).length() > BASE_SPEED * 0.55
 
 
+## Fresh spawn kit. Bomb mode (economy): knife + Glock, no grenades.
+## Other modes: knife, Deagle, the preferred primary and a full set of grenades.
 func _reset_ammo() -> void:
-	_mag = DEFAULT_MAG.duplicate()
-	_reserve = DEFAULT_RESERVE.duplicate()
+	_mag = {W_KNIFE: -1}
+	_reserve = {W_KNIFE: -1}
+	if eco_mode:
+		give(W_GLOCK)
+		nades.assign([0, 0, 0])
+	else:
+		give(W_DEAGLE)
+		give(preferred_primary if preferred_primary >= 0 else _spawn_weapon())
+		nades.assign(NADE_START)
+	nade_sel = 0
+	grenades_changed.emit(nades[0], nades[1], nades[2])
 	_sync_ammo()
+
+
+func _refill_ammo() -> void:
+	for w: int in _mag.keys():
+		_mag[w] = DEFAULT_MAG[w]
+		_reserve[w] = DEFAULT_RESERVE[w]
+	grenades_changed.emit(nades[0], nades[1], nades[2])
+
+
+## Puts weapon `w` in its slot (a new primary / pistol replaces the old one).
+func give(w: int) -> void:
+	var slot: Array = PRIMARIES if PRIMARIES.has(w) else (SECONDARIES if SECONDARIES.has(w) else [])
+	for old: int in slot:
+		if old != w and _mag.has(old):
+			_mag.erase(old)
+			_reserve.erase(old)
+			if weapon == old:
+				weapon = w
+	_mag[w] = DEFAULT_MAG[w]
+	_reserve[w] = DEFAULT_RESERVE[w]
+
+
+func owns(w: int) -> bool:
+	return w == W_KNIFE or (w == W_NADE and has_nades()) or _mag.has(w)
+
+
+func primary() -> int:
+	for w: int in PRIMARIES:
+		if _mag.has(w):
+			return w
+	return -1
+
+
+func secondary() -> int:
+	for w: int in SECONDARIES:
+		if _mag.has(w):
+			return w
+	return -1
+
+
+func best_weapon() -> int:
+	var p := primary()
+	if p >= 0:
+		return p
+	var s := secondary()
+	return s if s >= 0 else W_KNIFE
+
+
+func has_nades() -> bool:
+	return nades[0] + nades[1] + nades[2] > 0
+
+
+func _cycle_nade() -> void:
+	for i in 3:
+		nade_sel = (nade_sel + 1) % 3
+		if nades[nade_sel] > 0:
+			return
+
+
+func price_of(item: String) -> int:
+	match item:
+		"he": return NADE_PRICES[Nade.HE]
+		"flash": return NADE_PRICES[Nade.FLASH]
+		"smoke": return NADE_PRICES[Nade.SMOKE]
+	return int(PRICES.get(int(item), 0))
+
+
+## Can this item be bought right now (money and slot limits)? `free` skips money.
+func can_buy(item: String, free: bool = false) -> bool:
+	if not free and money < price_of(item):
+		return false
+	match item:
+		"he": return nades[Nade.HE] < NADE_MAX[Nade.HE]
+		"flash": return nades[Nade.FLASH] < NADE_MAX[Nade.FLASH]
+		"smoke": return nades[Nade.SMOKE] < NADE_MAX[Nade.SMOKE]
+	return not _mag.has(int(item))
+
+
+## Buys a weapon (id as a string, e.g. "7") or a grenade ("he" / "flash" / "smoke").
+func buy(item: String, free: bool = false) -> bool:
+	if not can_buy(item, free):
+		return false
+	if not free:
+		money -= price_of(item)
+	match item:
+		"he": nades[Nade.HE] += 1
+		"flash": nades[Nade.FLASH] += 1
+		"smoke": nades[Nade.SMOKE] += 1
+		_:
+			var w := int(item)
+			_commit_ammo()
+			give(w)
+			if PRIMARIES.has(w):
+				preferred_primary = w
+			# Pull out what you just bought, as in CS.
+			weapon = w
+			reloading = false
+			set_zoom(0)
+			_sync_ammo()
+	grenades_changed.emit(nades[0], nades[1], nades[2])
+	_emit_weapon()
+	return true
+
+
+func add_money(amount: int) -> void:
+	money = clampi(money + amount, 0, MAX_MONEY)
+	loadout_changed.emit()
 
 
 func _sync_ammo() -> void:
@@ -228,6 +357,8 @@ func _sync_ammo() -> void:
 
 
 func _commit_ammo() -> void:
+	if weapon == W_KNIFE or weapon == W_NADE or not _mag.has(weapon):
+		return
 	_mag[weapon] = ammo
 	_reserve[weapon] = reserve
 
@@ -402,7 +533,7 @@ func _accelerate(dir: Vector3, wish_speed: float, accel: float, delta: float) ->
 
 func _speed_mult() -> float:
 	match weapon:
-		W_KNIFE: return KNIFE_SPEED_MULT
+		W_KNIFE, W_NADE: return KNIFE_SPEED_MULT
 		W_GLOCK: return GLOCK_SPEED_MULT
 		W_DEAGLE: return DEAGLE_SPEED_MULT
 		W_SMG: return SMG_SPEED_MULT
@@ -418,6 +549,7 @@ func _speed_mult() -> float:
 func weapon_name() -> String:
 	match weapon:
 		W_KNIFE: return "KNIFE"
+		W_NADE: return Nade.NAMES[nade_sel]
 		W_GLOCK: return "GLOCK"
 		W_DEAGLE: return "DEAGLE"
 		W_SMG: return "SMG"
@@ -428,6 +560,17 @@ func weapon_name() -> String:
 		_: return "AWM"
 
 
+## Display name of any weapon id ("" for none).
+func weapon_name_of(w: int) -> String:
+	if w < 0:
+		return ""
+	var keep := weapon
+	weapon = w
+	var n := weapon_name()
+	weapon = keep
+	return n
+
+
 func _handle_weapon_switch() -> void:
 	var sel := _want_weapon()
 	if sel >= 0 and sel != weapon:
@@ -435,6 +578,17 @@ func _handle_weapon_switch() -> void:
 
 
 func equip(w: int) -> void:
+	if w == W_NADE:
+		if not has_nades():
+			return
+		if weapon == W_NADE:
+			_cycle_nade()
+			_emit_weapon()
+			return
+		if nades[nade_sel] <= 0:
+			_cycle_nade()
+	elif w != W_KNIFE and not _mag.has(w):
+		return
 	if w == weapon:
 		return
 	_commit_ammo()
@@ -478,26 +632,11 @@ func _zoom_fov(level: int) -> float:
 	return float(fovs[level - 1])
 
 
-## Оригинальная механика: Shift зажал = прицел (зум), отпустил = автоматический выстрел.
-## Weapon zoom is configured per weapon; releasing aim fires a shot.
+## CS scoping: right mouse button steps through the zoom levels (AWM 2, Scout 1) and back out.
 func _update_aim_zoom() -> void:
-	var can_zoom := max_zoom() > 0 and alive and not frozen
-	var held := can_zoom and _want_zoom_held()
-	if held:
-		_zoom_hold_t += get_physics_process_delta_time()
-	if held and not _zoom_held:
-		_zoom_hold_t = 0.0
-		set_zoom(1)
-	elif not held and _zoom_held:
-		var was_aiming := zoom_level > 0
-		# Fire BEFORE un-scoping: the shot must use the scoped accuracy
-		# (it used to un-scope first, so every release shot was a 5° no-scope).
-		# A blip shorter than MIN_AIM_HOLD (stray key event) never fires.
-		if was_aiming and _zoom_hold_t >= MIN_AIM_HOLD and alive and not frozen \
-				and not reloading and _fire_cd <= 0.0 and not busy:
-			fire()
-		set_zoom(0)
-	_zoom_held = held
+	if _want_scope_toggle() and max_zoom() > 0 and alive and not frozen and not reloading:
+		set_zoom((zoom_level + 1) % (max_zoom() + 1))
+		_snd("reload", 0.2, -18.0)
 
 
 ## Drop the aim without shooting (window lost focus, menus...).
@@ -516,7 +655,7 @@ func set_zoom(level: int) -> void:
 
 
 func can_reload() -> bool:
-	return weapon != W_KNIFE and not reloading and ammo < mag_size() and reserve > 0
+	return weapon != W_KNIFE and weapon != W_NADE and not reloading and ammo < mag_size() and reserve > 0
 
 
 func start_reload() -> void:
@@ -539,6 +678,15 @@ func _finish_reload() -> void:
 
 
 func fire() -> void:
+	if weapon == W_NADE:
+		if throw_grenade(nade_sel, get_aim_origin() + get_aim_direction() * 20.0, false):
+			if nades[nade_sel] <= 0:
+				if has_nades():
+					_cycle_nade()
+					_emit_weapon()
+				else:
+					equip(best_weapon())
+		return
 	if weapon == W_KNIFE:
 		_snd("knife")
 		_fire_knife()
@@ -555,7 +703,7 @@ func fire() -> void:
 
 func _tick_combat(delta: float) -> void:
 	_since_shot += delta
-	if weapon == W_KNIFE:
+	if weapon == W_KNIFE or weapon == W_NADE:
 		_punch *= exp(-10.0 * delta)
 		return
 	var s: Dictionary = Stats.get_stats(weapon)
@@ -591,7 +739,7 @@ func _current_inaccuracy(s: Dictionary) -> float:
 
 ## Spread the crosshair should show for the equipped weapon (radians).
 func current_spread() -> float:
-	if weapon == W_KNIFE:
+	if weapon == W_KNIFE or weapon == W_NADE:
 		return 0.0
 	return _current_inaccuracy(Stats.get_stats(weapon))
 
@@ -617,7 +765,7 @@ func _shot_direction() -> Vector3:
 ## Share of the recoil punch the camera shows (rifles: half, like CS, so the
 ## crosshair lies and the spray has to be learned). Bullets always get all of it.
 func view_frac() -> float:
-	if weapon == W_KNIFE:
+	if weapon == W_KNIFE or weapon == W_NADE:
 		return 1.0
 	return float(Stats.get_stats(weapon).get("view_frac", 1.0))
 
@@ -998,9 +1146,14 @@ func reset_actor(pos: Vector3, yaw: float) -> void:
 	velocity = Vector3.ZERO
 	global_position = pos
 	rotation = Vector3(0.0, yaw, 0.0)
-	weapon = _spawn_weapon()
 	reloading = false
-	_reset_ammo()
+	if keep_loadout:
+		_refill_ammo()
+	else:
+		_reset_ammo()
+	keep_loadout = false
+	weapon = best_weapon()
+	_sync_ammo()
 	zoom_level = 0
 	_fire_cd = 0.0
 	_reload_t = 0.0
@@ -1010,7 +1163,6 @@ func reset_actor(pos: Vector3, yaw: float) -> void:
 	_fire_inacc = 0.0
 	is_crouching = false
 	is_walking = false
-	nades.assign(NADE_START)
 	blind_t = 0.0
 	_throw_cd = 0.0
 	grenades_changed.emit(nades[0], nades[1], nades[2])
@@ -1031,7 +1183,8 @@ func set_frozen(value: bool) -> void:
 
 
 func _emit_weapon() -> void:
-	weapon_changed.emit(weapon_name(), ammo, reserve, weapon == W_KNIFE)
+	weapon_changed.emit(weapon_name(), ammo, reserve, weapon == W_KNIFE or weapon == W_NADE)
+	loadout_changed.emit()
 
 
 ## Holding the use key (E): plant / defuse the bomb.
@@ -1097,7 +1250,7 @@ func _want_crouch() -> bool: return false
 func _want_walk() -> bool: return false
 func _want_fire() -> bool: return false
 func _want_reload() -> bool: return false
-func _want_zoom_held() -> bool: return false   # Shift зажат = аим
+func _want_scope_toggle() -> bool: return false
 func _want_weapon() -> int: return -1
 func get_aim_origin() -> Vector3:
 	return camera.global_position if camera != null else global_position + Vector3.UP * 1.55

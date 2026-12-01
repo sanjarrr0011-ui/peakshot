@@ -17,6 +17,7 @@ var _shotgun_root: Node3D
 var _scout_root: Node3D
 var _ak_root: Node3D
 var _m4_root: Node3D
+var _nade_root: Node3D
 var _wood_mat: StandardMaterial3D
 var _shake := 0.0
 var _throw_req := -1
@@ -81,6 +82,22 @@ func _build_viewmodel() -> void:
 	_build_knife()
 	_build_ak()
 	_build_m4()
+	_nade_root = Node3D.new()
+	_nade_root.position = Vector3(0.28, -0.26, -0.42)
+	_viewmodel.add_child(_nade_root)
+	var nade_mat := StandardMaterial3D.new()
+	nade_mat.albedo_color = Color(0.25, 0.32, 0.18)
+	nade_mat.roughness = 0.5
+	var ball := MeshInstance3D.new()
+	var sph := SphereMesh.new()
+	sph.radius = 0.055
+	sph.height = 0.13
+	ball.mesh = sph
+	ball.material_override = nade_mat
+	_nade_root.add_child(ball)
+	_box(_nade_root, Vector3(0.025, 0.04, 0.025), Vector3(0.0, 0.075, 0.0), _accent_mat)
+	_box(_nade_root, Vector3(0.012, 0.07, 0.02), Vector3(0.03, 0.05, 0.0), _accent_mat, Vector3(0.0, 0.0, -0.5))
+	_box(_nade_root, Vector3(0.085, 0.09, 0.11), Vector3(0.01, -0.06, 0.03), _hand_mat)
 
 
 func _build_awm() -> void:
@@ -348,7 +365,7 @@ func _on_weapon_changed(_w_name: String, _a: int, _r: int, _is_melee: bool) -> v
 	var roots := {
 		W_AWM: _awm_root, W_KNIFE: _knife_root, W_GLOCK: _glock_root,
 		W_DEAGLE: _deagle_root, W_SMG: _smg_root, W_SHOTGUN: _shotgun_root, W_SCOUT: _scout_root,
-		W_RIFLE: _ak_root, W_CARBINE: _m4_root,
+		W_RIFLE: _ak_root, W_CARBINE: _m4_root, W_NADE: _nade_root,
 	}
 	for w in roots:
 		var root: Node3D = roots[w]
@@ -361,6 +378,8 @@ var _cam_recoil := 0.0
 var _cam_flinch := 0.0
 var _lmb_just_pressed := false
 var _rmb_just_pressed := false
+var _lmb_down := false
+var _rmb_as_lmb := false   # macOS turns Ctrl+click into a right click: treat it as a left click
 
 
 func _on_zoom_changed(level: int) -> void:
@@ -376,32 +395,60 @@ func _input(event: InputEvent) -> void:
 	var captured := Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
 
 	# Direct mouse button events for responsive shooting & scoping
-	if captured and event is InputEventMouseButton and event.pressed:
-		if event.button_index == MOUSE_BUTTON_LEFT:
-			_lmb_just_pressed = true
-		elif event.button_index == MOUSE_BUTTON_RIGHT:
-			_rmb_just_pressed = true
-		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			equip((weapon + 1) % WEAPON_COUNT)
-		elif event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			equip((weapon + WEAPON_COUNT - 1) % WEAPON_COUNT)
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		var ctrl := mb.ctrl_pressed or Input.is_physical_key_pressed(KEY_CTRL)
+		if not mb.pressed:
+			if mb.button_index == MOUSE_BUTTON_LEFT or (mb.button_index == MOUSE_BUTTON_RIGHT and _rmb_as_lmb):
+				_lmb_down = false
+				_rmb_as_lmb = false
+		elif captured:
+			if mb.button_index == MOUSE_BUTTON_LEFT:
+				_lmb_just_pressed = true
+				_lmb_down = true
+			elif mb.button_index == MOUSE_BUTTON_RIGHT and ctrl:
+				_lmb_just_pressed = true
+				_lmb_down = true
+				_rmb_as_lmb = true
+			elif mb.button_index == MOUSE_BUTTON_RIGHT:
+				_rmb_just_pressed = true
+			elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+				_cycle_slot(1)
+			elif mb.button_index == MOUSE_BUTTON_WHEEL_UP:
+				_cycle_slot(-1)
 
-	# Direct number keys 1-7 and Q for instant weapon switching
+	# CS slots: 1 primary, 2 pistol, 3 knife, 4 grenades (press again to switch grenade).
 	if event is InputEventKey and event.pressed and not event.echo:
 		match event.physical_keycode:
-			KEY_1: equip(W_AWM)
-			KEY_2: equip(W_KNIFE)
-			KEY_3: equip(W_GLOCK)
-			KEY_4: equip(W_DEAGLE)
-			KEY_5: equip(W_SMG)
-			KEY_6: equip(W_SHOTGUN)
-			KEY_7: equip(W_SCOUT)
-			KEY_8: equip(W_RIFLE)
-			KEY_9: equip(W_CARBINE)
+			KEY_1: equip(primary())
+			KEY_2: equip(secondary())
+			KEY_3: equip(W_KNIFE)
+			KEY_4: equip(W_NADE)
+			KEY_B: _toggle_buy()
 			KEY_Q: equip(_last_weapon)
 			KEY_G: _throw_req = Nade.HE
 			KEY_F: _throw_req = Nade.FLASH
 			KEY_V: _throw_req = Nade.SMOKE
+
+
+func _slots() -> Array[int]:
+	var out: Array[int] = []
+	for w: int in [primary(), secondary(), W_KNIFE, W_NADE]:
+		if w >= 0 and owns(w):
+			out.append(w)
+	return out
+
+
+func _cycle_slot(step: int) -> void:
+	var slots := _slots()
+	var i := slots.find(weapon)
+	equip(slots[(i + step + slots.size()) % slots.size()])
+
+
+func _toggle_buy() -> void:
+	var root := get_tree().current_scene
+	if root != null and root.has_method("toggle_buy_menu"):
+		root.toggle_buy_menu()
 
 
 func _physics_process(delta: float) -> void:
@@ -507,21 +554,12 @@ func _want_crouch() -> bool:
 
 
 func _want_walk() -> bool:
-	# Shift is the aim key now: walking is only the (unbound) `walk` action,
-	# so holding Shift no longer slows you down.
-	return Input.is_action_pressed("walk")
-
-
-## HOLD Shift (or RMB) = aim/zoom; releasing fires (see Actor._update_aim_zoom).
-func _want_zoom_held() -> bool:
-	# Only real input to a focused, mouse-captured game counts as aiming.
-	if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED or not _has_focus:
-		return false
-	return Input.is_physical_key_pressed(KEY_SHIFT) or Input.is_action_pressed("scope")
+	# CS: Shift = walk (quiet, accurate).
+	return Input.is_physical_key_pressed(KEY_SHIFT) or Input.is_action_pressed("walk")
 
 
 func _want_scope_toggle() -> bool:
-	return _rmb_just_pressed or Input.is_action_just_pressed("scope")
+	return _rmb_just_pressed
 
 
 var _has_focus := true
@@ -539,7 +577,7 @@ func _want_fire() -> bool:
 	if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED or not _has_focus:
 		return false
 	if weapon == W_KNIFE or weapon == W_SMG or weapon == W_RIFLE or weapon == W_CARBINE:
-		return Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or Input.is_action_pressed("shoot")
+		return _lmb_down or Input.is_action_pressed("shoot")
 	return _lmb_just_pressed or Input.is_action_just_pressed("shoot")
 
 

@@ -7,15 +7,17 @@ const AimOverlayBuilder = preload("res://peapshot/aim_overlays.gd")
 ## hitmarkers with audio, and 100 HP health bars.
 
 const WEAPONS := [
-	{"slot": 1, "name": "AWM", "id": 0},
-	{"slot": 2, "name": "KNIFE", "id": 1},
-	{"slot": 3, "name": "GLOCK", "id": 2},
-	{"slot": 4, "name": "DEAGLE", "id": 3},
-	{"slot": 5, "name": "SMG", "id": 4},
-	{"slot": 6, "name": "SHOTGUN", "id": 5},
-	{"slot": 7, "name": "SCOUT", "id": 6},
-	{"slot": 8, "name": "AK", "id": 7},
-	{"slot": 9, "name": "M4", "id": 8},
+	{"slot": 1, "name": "PRIMARY", "id": 0},
+	{"slot": 2, "name": "PISTOL", "id": 1},
+	{"slot": 3, "name": "KNIFE", "id": 2},
+	{"slot": 4, "name": "GRENADE", "id": 3},
+]
+## Buy menu: [label, item id for Actor.buy(), price]. Grouped like CS.
+const BUY_GROUPS := [
+	["PISTOLS", [["Glock", "2", 200], ["Desert Eagle", "3", 700]]],
+	["SMG / HEAVY", [["SMG", "4", 1250], ["Shotgun", "5", 1100]]],
+	["RIFLES", [["AK", "7", 2700], ["M4", "8", 3100], ["Scout", "6", 1700], ["AWM", "0", 4750]]],
+	["GRENADES", [["HE grenade", "he", 300], ["Flashbang", "flash", 200], ["Smoke", "smoke", 300]]],
 ]
 
 var _hp_bar: ProgressBar
@@ -29,6 +31,12 @@ var _center: Label
 var _hint: Label
 var _hitmarker: Control
 var _nade_label: Label
+var _money_label: Label
+var _buy_hint: Label
+var _buy_panel: PanelContainer
+var _buy_money: Label
+var _buy_buttons := {}       # item id -> Button
+signal buy_pressed(item: String)
 var _blind_rect: ColorRect
 var _blind_t := 0.0
 var _blind_dur := 1.0
@@ -99,7 +107,12 @@ func _build() -> void:
 	# Weapon + ammo (bottom right)
 	_weapon_label = _make_label(root, Vector2(956, 642), Vector2(300, 30), 24, HORIZONTAL_ALIGNMENT_RIGHT)
 	_nade_label = _make_label(root, Vector2(956, 614), Vector2(300, 24), 15, HORIZONTAL_ALIGNMENT_RIGHT)
-	_nade_label.text = "[G] HE 1   [F] FLASH 2   [V] SMOKE 1"
+	_nade_label.text = "HE 1   FLASH 2   SMOKE 1"
+	_money_label = _make_label(root, Vector2(24, 612), Vector2(260, 30), 24, HORIZONTAL_ALIGNMENT_LEFT)
+	_money_label.add_theme_color_override("font_color", Color(0.45, 1.0, 0.5))
+	_buy_hint = _make_label(root, Vector2(240, 150), Vector2(800, 26), 18, HORIZONTAL_ALIGNMENT_CENTER)
+	_buy_hint.add_theme_color_override("font_color", Color(0.45, 1.0, 0.5))
+	_build_buy_menu(root)
 	# Flashbang white-out, above everything else in the HUD.
 	_blind_rect = ColorRect.new()
 	_blind_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -142,7 +155,7 @@ func _build() -> void:
 	_objective.text = ""
 
 	_hint = _make_label(root, Vector2(240, 622), Vector2(800, 22), 13, HORIZONTAL_ALIGNMENT_CENTER)
-	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT or RMB aim  •  LMB shoot  •  1-9 weapons  •  G/F/V grenades  •  R reload  •  Q quickswitch"
+	_hint.text = "WASD move  •  SHIFT walk  •  CTRL crouch  •  LMB shoot  •  RMB scope  •  1-4 slots  •  B buy  •  R reload  •  Q last weapon"
 	_hint.modulate = Color(1, 1, 1, 0.55)
 
 	# Hitmarker: four diagonal ticks around the crosshair (white hit, gold headshot, red kill).
@@ -416,8 +429,8 @@ func _build_crosshair(root: Control) -> void:
 func _build_weapon_bar(root: Control) -> void:
 	var bar := HBoxContainer.new()
 	bar.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-	bar.offset_left = -430
-	bar.offset_right = 430
+	bar.offset_left = -300
+	bar.offset_right = 300
 	bar.offset_top = -68
 	bar.offset_bottom = -22
 	bar.add_theme_constant_override("separation", 6)
@@ -426,7 +439,7 @@ func _build_weapon_bar(root: Control) -> void:
 
 	for w in WEAPONS:
 		var slot := PanelContainer.new()
-		slot.custom_minimum_size = Vector2(92, 42)
+		slot.custom_minimum_size = Vector2(142, 42)
 		slot.mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 		var style := StyleBoxFlat.new()
@@ -673,12 +686,6 @@ func set_weapon(w_name: String, ammo: int, reserve: int, is_melee: bool) -> void
 	else:
 		_ammo_label.text = "%d / %d" % [ammo, reserve]
 
-	var id := 0
-	for w in WEAPONS:
-		if str(w["name"]) == w_name:
-			id = int(w["id"])
-			break
-	_update_weapon_bar(id)
 
 
 func trigger_shot_bloom() -> void:
@@ -711,7 +718,7 @@ func set_mode(mode_name: String) -> void:
 	if _team_mode:
 		_enemy_label.remove_theme_color_override("font_color")
 	var extra := "  •  E plant/defuse" if mode_name == "Bomb" else ""
-	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT/RMB aim  •  LMB shoot  •  1-9 weapons  •  G/F/V grenades  •  R reload" + extra
+	_hint.text = "WASD move  •  SHIFT walk  •  CTRL crouch  •  LMB shoot  •  RMB scope  •  1-4 slots  •  B buy  •  R reload" + extra
 
 
 func set_score_text(text: String) -> void:
@@ -804,7 +811,94 @@ func show_hitmarker(headshot: bool, killed: bool = false) -> void:
 
 func set_grenades(he: int, flash: int, smoke: int) -> void:
 	if _nade_label != null:
-		_nade_label.text = "[G] HE %d   [F] FLASH %d   [V] SMOKE %d" % [he, flash, smoke]
+		_nade_label.text = "HE %d   FLASH %d   SMOKE %d" % [he, flash, smoke]
+
+
+## CS slot bar: names of what is in slots 1-4 ("" = empty) and which slot is in hand.
+func set_loadout(names: Array, active_slot: int, money: int, show_money: bool) -> void:
+	for i in mini(names.size(), _weapon_slot_labels.size()):
+		var n: String = names[i]
+		_weapon_slot_labels[i].text = "[%d] %s" % [i + 1, n if n != "" else "—"]
+	_update_weapon_bar(active_slot)
+	if _money_label != null:
+		_money_label.text = "$ %d" % money if show_money else ""
+	if _buy_money != null:
+		_buy_money.text = "$ %d" % money
+
+
+func set_buy_hint(text: String) -> void:
+	if _buy_hint != null:
+		_buy_hint.text = text
+
+
+func is_buy_open() -> bool:
+	return _buy_panel != null and _buy_panel.visible
+
+
+func show_buy_menu(on: bool) -> void:
+	if _buy_panel != null:
+		_buy_panel.visible = on
+
+
+## Enables / disables buy buttons. `state` maps item id -> "ok" / "owned" / "money".
+func refresh_buy(state: Dictionary) -> void:
+	for item: String in _buy_buttons.keys():
+		var b: Button = _buy_buttons[item]
+		var st: String = state.get(item, "money")
+		b.disabled = st != "ok"
+		b.modulate = Color(1, 1, 1) if st == "ok" else (Color(0.55, 0.9, 1.0) if st == "owned" else Color(0.6, 0.6, 0.6))
+
+
+func _build_buy_menu(root: Control) -> void:
+	_buy_panel = PanelContainer.new()
+	_buy_panel.set_anchors_preset(Control.PRESET_CENTER)
+	_buy_panel.offset_left = -330
+	_buy_panel.offset_right = 330
+	_buy_panel.offset_top = -230
+	_buy_panel.offset_bottom = 230
+	var st := StyleBoxFlat.new()
+	st.bg_color = Color(0.04, 0.06, 0.09, 0.94)
+	st.border_color = Color(0.45, 1.0, 0.5, 0.7)
+	st.set_border_width_all(2)
+	st.set_corner_radius_all(8)
+	st.set_content_margin_all(18)
+	_buy_panel.add_theme_stylebox_override("panel", st)
+	_buy_panel.visible = false
+	_buy_panel.z_index = 50
+	root.add_child(_buy_panel)
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation", 8)
+	_buy_panel.add_child(col)
+	var head := HBoxContainer.new()
+	col.add_child(head)
+	var title := Label.new()
+	title.text = "BUY MENU   (B to close)"
+	title.add_theme_font_size_override("font_size", 22)
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	head.add_child(title)
+	_buy_money = Label.new()
+	_buy_money.add_theme_font_size_override("font_size", 22)
+	_buy_money.add_theme_color_override("font_color", Color(0.45, 1.0, 0.5))
+	head.add_child(_buy_money)
+	for g: Array in BUY_GROUPS:
+		var cap := Label.new()
+		cap.text = str(g[0])
+		cap.add_theme_font_size_override("font_size", 13)
+		cap.add_theme_color_override("font_color", Color(0.6, 0.68, 0.8))
+		col.add_child(cap)
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		col.add_child(row)
+		for it: Array in g[1]:
+			var b := Button.new()
+			b.text = "%s\n$%d" % [it[0], it[2]]
+			b.custom_minimum_size = Vector2(146, 54)
+			b.focus_mode = Control.FOCUS_NONE
+			b.add_theme_font_size_override("font_size", 15)
+			var item: String = it[1]
+			b.pressed.connect(func() -> void: buy_pressed.emit(item))
+			row.add_child(b)
+			_buy_buttons[item] = b
 
 
 func flash_blind(duration: float, strength: float) -> void:

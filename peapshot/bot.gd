@@ -34,6 +34,7 @@ var team_colors := false
 var goal := Vector3.INF
 var goal_action := ""           # "", "plant", "defuse", "hold"
 var goal_look := Vector3.INF    # where to watch while holding
+var on_route := false           # walking an attack lane: only fight what is close
 
 ## Current target (the closest visible enemy, or the duel opponent).
 var target: Actor
@@ -256,7 +257,32 @@ func _set_skill(react: float, flick: float, track: float, lead: float, head: flo
 
 
 func _spawn_weapon() -> int:
-	return _favorite
+	return _favorite if PRIMARIES.has(_favorite) else W_RIFLE
+
+
+## Round start in Bomb mode: buy like a CS player. Full buy when rich, force-buy
+## something cheaper sometimes, otherwise save (eco) with the pistol.
+func auto_buy() -> void:
+	var fav := _favorite if PRIMARIES.has(_favorite) else (W_RIFLE if randf() < 0.5 else W_CARBINE)
+	if primary() < 0:
+		var fav_price := int(PRICES[fav])
+		if money >= fav_price + 400:
+			buy(str(fav))
+		elif money >= 3100 and money < fav_price + 400:
+			buy(str(W_RIFLE if randf() < 0.6 else W_SMG))
+		elif money >= 2200 and randf() < 0.45:
+			buy(str(W_SMG if randf() < 0.6 else W_SHOTGUN))
+		elif money >= 1700 and randf() < 0.25:
+			buy(str(W_SCOUT))
+	if secondary() == W_GLOCK and money >= 1600 and randf() < 0.5:
+		buy(str(W_DEAGLE))
+	elif primary() < 0 and money >= 700 and randf() < 0.5:
+		buy(str(W_DEAGLE))
+	# Grenades with what is left (keep a little for next round).
+	for item: String in ["flash", "smoke", "he", "flash"]:
+		if money >= 900 or (primary() >= 0 and money >= 300):
+			buy(item)
+	equip(best_weapon())
 
 
 func _recoil_follow() -> float:
@@ -649,7 +675,8 @@ func _choose_weapon(dist: float) -> int:
 	if rifle and _has_ammo(_favorite) and dist >= 2.5:
 		want = _favorite
 	elif dist < 2.5:
-		want = W_SHOTGUN if _has_ammo(W_SHOTGUN) else W_KNIFE
+		# Only pull the knife when there is nothing to shoot with.
+		want = W_SHOTGUN if _has_ammo(W_SHOTGUN) else (best_weapon() if _has_ammo(best_weapon()) else W_KNIFE)
 	elif dist < 6.5:
 		want = W_SHOTGUN
 	elif dist < 13.0:
@@ -687,7 +714,10 @@ func _roam(delta: float) -> Vector3:
 	var objective := goal_action == "plant" or goal_action == "defuse"
 	var remembered := _last_known != Vector3.INF and _last_known_t < MEMORY_TIME
 	var dest := Vector3.INF
-	if remembered and not holding and not objective:
+	# Lane discipline: on the way to a site, do not run off after distant noises (that
+	# is how everyone ended up dying in mid); only react to enemies close by.
+	var distracted := remembered and not (on_route and _flat_dist(global_position, _last_known) > 14.0)
+	if distracted and not holding and not objective:
 		dest = _last_known
 	elif goal != Vector3.INF:
 		dest = goal

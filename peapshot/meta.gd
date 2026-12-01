@@ -99,6 +99,7 @@ func _setup_inputs() -> void:
 	# keeps working instead of logging an unknown-action error.
 	if not InputMap.has_action("walk"):
 		InputMap.add_action("walk")
+	_bind_key("walk", KEY_SHIFT)
 	_bind_key("reload", KEY_R)
 	_bind_key("quick_switch", KEY_Q)
 	_bind_key("weapon_1", KEY_1)
@@ -119,8 +120,6 @@ func _setup_inputs() -> void:
 	_bind_key("weapon_scout", KEY_7)
 	_bind_mouse("shoot", MOUSE_BUTTON_LEFT)
 	_bind_mouse("scope", MOUSE_BUTTON_RIGHT)
-	# Legacy binding: holding Shift aims too (as it did originally), alongside RMB.
-	_bind_key("scope", KEY_SHIFT)
 	_bind_mouse("next_weapon", MOUSE_BUTTON_WHEEL_DOWN)
 	_bind_mouse("prev_weapon", MOUSE_BUTTON_WHEEL_UP)
 
