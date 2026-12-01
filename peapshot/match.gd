@@ -355,6 +355,7 @@ func _return_to_menu() -> void:
 
 func _clear_match() -> void:
 	Actor.Fx.clear()
+	Actor.Nade.clear_all()
 	for node: Node in [arena, player, _spectate_cam]:
 		if node != null and is_instance_valid(node):
 			node.queue_free()
@@ -408,6 +409,7 @@ func _start_match(map_name: String) -> void:
 	player.health_changed.connect(hud.set_hp)
 	player.weapon_changed.connect(hud.set_weapon)
 	player.zoom_changed.connect(hud.set_zoom)
+	player.grenades_changed.connect(hud.set_grenades)
 	player.shot.connect(_on_player_shot)
 
 	var names: Array = Meta.OPP_NAMES.duplicate()
@@ -496,6 +498,7 @@ func _yaw_towards(from: Vector3, to: Vector3) -> float:
 
 
 func _begin_round() -> void:
+	Actor.Nade.clear_all()
 	var counts := [0, 0]
 	var a: Vector3 = current_map.get("spawn_a", Vector3(-25.0, 0.1, 0.0))
 	var b: Vector3 = current_map.get("spawn_b", Vector3(25.0, 0.1, 0.0))
@@ -731,6 +734,8 @@ func _player_sees(e: Actor) -> bool:
 		return false
 	var q := PhysicsRayQueryParameters3D.create(player.camera.global_position, e.global_position + Vector3.UP * 1.2)
 	q.collision_mask = 1
+	if Actor.Nade.sight_blocked(player.camera.global_position, e.global_position + Vector3.UP * 1.2):
+		return false
 	return world.get_world_3d().direct_space_state.intersect_ray(q).is_empty()
 
 

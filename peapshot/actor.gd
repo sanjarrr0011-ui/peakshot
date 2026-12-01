@@ -9,9 +9,12 @@ signal health_changed(hp: int, max_hp: int)
 signal weapon_changed(weapon_name: String, ammo: int, reserve: int, is_melee: bool)
 signal shot(hit: bool, headshot: bool, killed: bool)
 signal zoom_changed(level: int)
+signal grenades_changed(he: int, flash: int, smoke: int)
 
 const Stats := preload("res://peapshot/weapon_stats.gd")
 const Fx := preload("res://peapshot/fx.gd")
+const Nade := preload("res://peapshot/grenades.gd")
+const NADE_START := [1, 2, 1]   # HE, flash, smoke at every (re)spawn
 const TAG_TIME := 0.3          # CS "tagging": getting shot slows you down briefly
 const TAG_SPEED := 0.6
 
@@ -174,6 +177,10 @@ var _step_timer := 0.0
 var _self_rids: Array[RID] = []
 var _mag := {}
 var _reserve := {}
+var nades: Array[int] = [1, 2, 1]
+var blind_t := 0.0                 # seconds left of being flashed
+var blind_strength := 0.0
+var _throw_cd := 0.0
 
 
 func _ready() -> void:
@@ -252,6 +259,8 @@ func _collect_rids() -> void:
 
 func _physics_process(delta: float) -> void:
 	_fire_cd = maxf(_fire_cd - delta, 0.0)
+	_throw_cd = maxf(_throw_cd - delta, 0.0)
+	blind_t = maxf(blind_t - delta, 0.0)
 	spawn_protect = maxf(spawn_protect - delta, 0.0)
 	_tick_combat(delta)
 	if reloading:
@@ -280,6 +289,9 @@ func _physics_process(delta: float) -> void:
 	_think(delta)
 	_update_aim(delta)
 	_handle_weapon_switch()
+	var nade := _want_throw()
+	if nade >= 0:
+		throw_grenade(nade, get_aim_origin() + get_aim_direction() * 20.0, false)
 
 	if _want_reload() and can_reload():
 		start_reload()
@@ -932,14 +944,14 @@ func _spawn_wall_impact(pos: Vector3, normal: Vector3, collider: Object = null) 
 
 # --- Damage & Health -------------------------------------------------------
 
-func take_damage(amount: int, is_head: bool, from_pos: Vector3, attacker: Actor = null) -> void:
+func take_damage(amount: int, is_head: bool, from_pos: Vector3, attacker: Actor = null, weapon_label: String = "") -> void:
 	if not alive or spawn_protect > 0.0:
 		return
 	if attacker != null and attacker != self and attacker.team == team:
 		return
 	last_attacker = attacker
 	last_hit_head = is_head
-	last_weapon = attacker.weapon_name() if attacker != null else ""
+	last_weapon = weapon_label if weapon_label != "" else (attacker.weapon_name() if attacker != null else "")
 	last_damage = amount
 	var push := global_position - from_pos
 	push.y = 0.0
@@ -998,6 +1010,10 @@ func reset_actor(pos: Vector3, yaw: float) -> void:
 	_fire_inacc = 0.0
 	is_crouching = false
 	is_walking = false
+	nades.assign(NADE_START)
+	blind_t = 0.0
+	_throw_cd = 0.0
+	grenades_changed.emit(nades[0], nades[1], nades[2])
 	if camera != null:
 		camera.position = Vector3(0.0, 1.6, 0.0)
 		camera.fov = hip_fov()
@@ -1023,7 +1039,52 @@ func wants_use() -> bool:
 	return alive and not frozen and _want_use()
 
 
+# --- Grenades ------------------------------------------------------------------
+
+## Throws grenade `kind` (Nade.HE / FLASH / SMOKE). The player throws along the view;
+## bots lob it so it lands on `target` (lob = true).
+func throw_grenade(kind: int, target: Vector3, lob: bool) -> bool:
+	if kind < 0 or kind >= nades.size() or nades[kind] <= 0:
+		return false
+	if not alive or frozen or busy or _throw_cd > 0.0:
+		return false
+	var parent := get_parent() as Node3D
+	if parent == null:
+		return false
+	var dir := get_aim_direction()
+	var origin := get_aim_origin() + dir * 0.5 + Vector3.UP * 0.05
+	var vel: Vector3
+	if lob:
+		vel = Nade.lob_velocity(origin, target)
+	else:
+		vel = (dir + Vector3.UP * 0.12).normalized() * Nade.THROW_SPEED + Vector3(velocity.x, 0.0, velocity.z) * 0.7
+	Nade.throw(parent, self, kind, origin, vel)
+	nades[kind] -= 1
+	_throw_cd = 0.9
+	_fire_cd = maxf(_fire_cd, 0.35)
+	_snd("knife", 0.1, -8.0)
+	grenades_changed.emit(nades[0], nades[1], nades[2])
+	return true
+
+
+## Flashbang hit: `strength` 0..1 (1 = looked straight at it).
+func blind(duration: float, strength: float) -> void:
+	if not alive:
+		return
+	if duration > blind_t:
+		blind_t = duration
+		blind_strength = strength
+	_on_blinded(duration, strength)
+
+
+func is_blind() -> bool:
+	return blind_t > 0.25 and blind_strength > 0.3
+
+
 # Virtual methods for subclasses
+func _want_throw() -> int: return -1
+func _on_blinded(_duration: float, _strength: float) -> void: pass
+func add_shake(_amount: float) -> void: pass
 func _spawn_weapon() -> int: return W_RIFLE
 func _on_died() -> void: pass
 func _on_respawn() -> void: pass

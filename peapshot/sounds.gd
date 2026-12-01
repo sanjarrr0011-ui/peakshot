@@ -49,6 +49,9 @@ func _build_sounds() -> void:
 	_streams["plant"] = _synth_beep(1200.0, 0.22)
 	_streams["defuse"] = _synth_fanfare(true)
 	_streams["explosion"] = _synth_explosion()
+	_streams["nade_bounce"] = _synth_tink()
+	_streams["flashbang"] = _synth_flashbang()
+	_streams["smoke_hiss"] = _synth_hiss()
 	_streams["awm"] = _synth_awm()
 	_streams["scout"] = _synth_scout()
 	_streams["deagle"] = _synth_deagle()
@@ -173,6 +176,45 @@ func _synth_rifle(body_hz: float, duration: float, weight: float) -> AudioStream
 		var tail := lp * exp(-t * 14.0) * 0.8
 		var thump := sin(2.0 * PI * body_hz * t * (1.0 - t * 1.5)) * exp(-t * 28.0) * weight
 		arr[i] = clampf(crack * 0.7 + tail + thump * 0.6, -1.0, 1.0) * 0.9
+	return _make_wav(arr)
+
+
+## Grenade hitting a wall: short metallic tink.
+func _synth_tink() -> AudioStreamWAV:
+	var count := int(SAMPLE_RATE * 0.12)
+	var arr := PackedFloat32Array()
+	arr.resize(count)
+	for i in count:
+		var t := float(i) / float(SAMPLE_RATE)
+		arr[i] = (sin(2.0 * PI * 2300.0 * t) * 0.5 + sin(2.0 * PI * 3700.0 * t) * 0.3) * exp(-t * 45.0)
+	return _make_wav(arr)
+
+
+## Flashbang: hard crack and a ringing whine.
+func _synth_flashbang() -> AudioStreamWAV:
+	var count := int(SAMPLE_RATE * 1.2)
+	var arr := PackedFloat32Array()
+	arr.resize(count)
+	for i in count:
+		var t := float(i) / float(SAMPLE_RATE)
+		var crack := (randf() * 2.0 - 1.0) * exp(-t * 25.0)
+		var ring := sin(2.0 * PI * 3200.0 * t) * exp(-t * 2.2) * 0.18
+		arr[i] = clampf(crack * 0.95 + ring, -1.0, 1.0)
+	return _make_wav(arr)
+
+
+## Smoke grenade: soft pop, then a long hiss.
+func _synth_hiss() -> AudioStreamWAV:
+	var count := int(SAMPLE_RATE * 1.8)
+	var arr := PackedFloat32Array()
+	arr.resize(count)
+	var lp := 0.0
+	for i in count:
+		var t := float(i) / float(SAMPLE_RATE)
+		lp = lerpf(lp, randf() * 2.0 - 1.0, 0.5)
+		var env := minf(t * 8.0, 1.0) * exp(-t * 1.1)
+		var pop := sin(2.0 * PI * 140.0 * t) * exp(-t * 30.0)
+		arr[i] = clampf(lp * env * 0.45 + pop * 0.5, -1.0, 1.0)
 	return _make_wav(arr)
 
 

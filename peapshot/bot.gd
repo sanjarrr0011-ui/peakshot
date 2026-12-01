@@ -64,6 +64,7 @@ var _strafe := 1.0
 var _strafe_timer := 0.0
 var _hop_cd := 0.0
 var _bhop_held := false
+var _nade_cd := 0.0
 
 # --- Navigation ---
 var _path := PackedVector3Array()
@@ -334,6 +335,7 @@ func _on_damaged(is_head: bool, _from_pos: Vector3) -> void:
 
 
 func _on_respawn() -> void:
+	_nade_cd = randf_range(2.0, 5.0)
 	if _nameplate != null:
 		_nameplate.visible = true
 	if _visual != null:
@@ -367,6 +369,7 @@ func _think(delta: float) -> void:
 	_burst_pause = maxf(_burst_pause - delta, 0.0)
 	_last_known_t += delta
 	_lost_t += delta
+	_nade_cd = maxf(_nade_cd - delta, 0.0)
 
 	if not alive or frozen:
 		_target_vis = false
@@ -375,6 +378,7 @@ func _think(delta: float) -> void:
 		return
 
 	_perceive()
+	_maybe_throw()
 
 	var wish := Vector3.ZERO
 	if _target_vis and target != null:
@@ -399,6 +403,11 @@ func _think(delta: float) -> void:
 
 ## Who can I see or hear? Picks the best visible enemy, otherwise remembers sounds.
 func _perceive() -> void:
+	if is_blind():
+		# Flashed: sees nothing, loses the target, and the aim drifts.
+		_target_vis = false
+		_aim_point += Vector3(randf_range(-1.0, 1.0), randf_range(-0.3, 0.3), randf_range(-1.0, 1.0)) * 0.08
+		return
 	var best: Actor = null
 	var best_score := INF
 	var best_point := Vector3.ZERO
@@ -471,7 +480,33 @@ func _clear_line(from: Vector3, to: Vector3) -> bool:
 	var q := PhysicsRayQueryParameters3D.create(from, to)
 	q.collision_mask = 1
 	q.exclude = _self_rids
+	if Nade.sight_blocked(from, to):
+		return false
 	return get_world_3d().direct_space_state.intersect_ray(q).is_empty()
+
+
+## Grenade use: HE / flash at an enemy we heard or just lost sight of; attackers
+## smoke off the defenders' side when they reach the site.
+func _maybe_throw() -> void:
+	if _nade_cd > 0.0 or reloading or busy or _target_vis:
+		return
+	var origin := get_aim_origin()
+	if _last_known != Vector3.INF and _last_known_t < 2.5:
+		var d := _flat_dist(global_position, _last_known)
+		if d > 7.0 and d < 26.0 and randf() < 0.025:
+			var kind := Nade.HE if nades[Nade.HE] > 0 and randf() < 0.6 else Nade.FLASH
+			if throw_grenade(kind, _last_known, true):
+				_nade_cd = randf_range(5.0, 9.0)
+				return
+	if nades[Nade.SMOKE] > 0 and goal != Vector3.INF and goal_look != Vector3.INF \
+			and (goal_action == "plant" or goal_action == "hold") and _flat_dist(global_position, goal) < 12.0:
+		var toward := goal_look - goal
+		toward.y = 0.0
+		if toward.length() > 1.0:
+			var spot := goal + toward.normalized() * minf(10.0, toward.length() * 0.5)
+			spot.y = 0.2
+			if origin.distance_to(spot) > 4.0 and throw_grenade(Nade.SMOKE, spot, true):
+				_nade_cd = 3.0
 
 
 ## First sight of a target: the crosshair lands near it with a flick error, then has to settle.

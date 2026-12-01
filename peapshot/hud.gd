@@ -28,6 +28,11 @@ var _score_label: Label
 var _center: Label
 var _hint: Label
 var _hitmarker: Control
+var _nade_label: Label
+var _blind_rect: ColorRect
+var _blind_t := 0.0
+var _blind_dur := 1.0
+var _blind_s := 0.0
 var _hit_kill := false
 var _hit_color := Color.WHITE
 var _damage_overlay: ColorRect
@@ -93,6 +98,15 @@ func _build() -> void:
 
 	# Weapon + ammo (bottom right)
 	_weapon_label = _make_label(root, Vector2(956, 642), Vector2(300, 30), 24, HORIZONTAL_ALIGNMENT_RIGHT)
+	_nade_label = _make_label(root, Vector2(956, 614), Vector2(300, 24), 15, HORIZONTAL_ALIGNMENT_RIGHT)
+	_nade_label.text = "[G] HE 1   [F] FLASH 2   [V] SMOKE 1"
+	# Flashbang white-out, above everything else in the HUD.
+	_blind_rect = ColorRect.new()
+	_blind_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_blind_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_blind_rect.color = Color(1, 1, 1, 0)
+	_blind_rect.z_index = 100
+	root.add_child(_blind_rect)
 	_weapon_label.text = "AWM"
 	_ammo_label = _make_label(root, Vector2(956, 674), Vector2(300, 36), 30, HORIZONTAL_ALIGNMENT_RIGHT)
 	_ammo_label.text = "5 / 25"
@@ -128,7 +142,7 @@ func _build() -> void:
 	_objective.text = ""
 
 	_hint = _make_label(root, Vector2(240, 622), Vector2(800, 22), 13, HORIZONTAL_ALIGNMENT_CENTER)
-	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT or RMB aim  •  LMB shoot  •  1-9 weapons  •  R reload  •  Q quickswitch"
+	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT or RMB aim  •  LMB shoot  •  1-9 weapons  •  G/F/V grenades  •  R reload  •  Q quickswitch"
 	_hint.modulate = Color(1, 1, 1, 0.55)
 
 	# Hitmarker: four diagonal ticks around the crosshair (white hit, gold headshot, red kill).
@@ -594,6 +608,10 @@ func set_zoom(level: int) -> void:
 
 func _process(delta: float) -> void:
 	_tick_extras(delta)
+	if _blind_t > 0.0:
+		_blind_t = maxf(_blind_t - delta, 0.0)
+		# Fully white for most of it, then fades out quickly at the end.
+		_blind_rect.color.a = clampf(_blind_t / (_blind_dur * 0.4), 0.0, 1.0) * clampf(_blind_s * 1.1, 0.0, 1.0)
 	_spread_px_smooth = lerpf(_spread_px_smooth, _spread_px, clampf(delta * 16.0, 0.0, 1.0))
 	if _crosshair != null and _crosshair.visible:
 		_recoil_bloom = maxf(_recoil_bloom - delta * 4.0, 0.0)
@@ -693,7 +711,7 @@ func set_mode(mode_name: String) -> void:
 	if _team_mode:
 		_enemy_label.remove_theme_color_override("font_color")
 	var extra := "  •  E plant/defuse" if mode_name == "Bomb" else ""
-	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT/RMB aim  •  LMB shoot  •  1-9 weapons  •  R reload" + extra
+	_hint.text = "W/A/S/D move  •  SPACE bhop  •  CTRL crouch  •  SHIFT/RMB aim  •  LMB shoot  •  1-9 weapons  •  G/F/V grenades  •  R reload" + extra
 
 
 func set_score_text(text: String) -> void:
@@ -782,6 +800,18 @@ func show_hitmarker(headshot: bool, killed: bool = false) -> void:
 			Sounds.play("headshot")
 		else:
 			Sounds.play("hit")
+
+
+func set_grenades(he: int, flash: int, smoke: int) -> void:
+	if _nade_label != null:
+		_nade_label.text = "[G] HE %d   [F] FLASH %d   [V] SMOKE %d" % [he, flash, smoke]
+
+
+func flash_blind(duration: float, strength: float) -> void:
+	if duration >= _blind_t:
+		_blind_t = duration
+		_blind_dur = duration
+		_blind_s = strength
 
 
 func flash_damage() -> void:

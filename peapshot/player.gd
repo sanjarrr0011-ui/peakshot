@@ -19,6 +19,7 @@ var _ak_root: Node3D
 var _m4_root: Node3D
 var _wood_mat: StandardMaterial3D
 var _shake := 0.0
+var _throw_req := -1
 var _body_mat: StandardMaterial3D
 var _accent_mat: StandardMaterial3D
 var _dark_mat: StandardMaterial3D
@@ -398,10 +399,14 @@ func _input(event: InputEvent) -> void:
 			KEY_8: equip(W_RIFLE)
 			KEY_9: equip(W_CARBINE)
 			KEY_Q: equip(_last_weapon)
+			KEY_G: _throw_req = Nade.HE
+			KEY_F: _throw_req = Nade.FLASH
+			KEY_V: _throw_req = Nade.SMOKE
 
 
 func _physics_process(delta: float) -> void:
 	super._physics_process(delta)
+	_throw_req = -1
 	_lmb_just_pressed = false
 	_rmb_just_pressed = false
 
@@ -536,6 +541,20 @@ func _want_fire() -> bool:
 	if weapon == W_KNIFE or weapon == W_SMG or weapon == W_RIFLE or weapon == W_CARBINE:
 		return Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or Input.is_action_pressed("shoot")
 	return _lmb_just_pressed or Input.is_action_just_pressed("shoot")
+
+
+func _want_throw() -> int:
+	return _throw_req if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED else -1
+
+
+func add_shake(amount: float) -> void:
+	_shake = maxf(_shake, amount)
+
+
+func _on_blinded(duration: float, strength: float) -> void:
+	var root := get_tree().current_scene
+	if root != null and root.has_node("HUD"):
+		root.get_node("HUD").flash_blind(duration, strength)
 
 
 func _want_reload() -> bool:
