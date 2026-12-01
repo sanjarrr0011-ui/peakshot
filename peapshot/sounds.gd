@@ -54,6 +54,8 @@ func _build_sounds() -> void:
 	_streams["deagle"] = _synth_deagle()
 	_streams["glock"] = _synth_glock()
 	_streams["smg"] = _synth_smg()
+	_streams["ak"] = _synth_rifle(150.0, 0.24, 1.0)
+	_streams["m4"] = _synth_rifle(210.0, 0.2, 0.8)
 	_streams["shotgun"] = _synth_shotgun()
 	_streams["knife"] = _synth_knife()
 	_streams["headshot"] = _synth_headshot()
@@ -155,6 +157,22 @@ func _synth_smg() -> AudioStreamWAV:
 		var noise := (randf() * 2.0 - 1.0) * exp(-t * 50.0)
 		var mech := sin(2.0 * PI * 340.0 * t) * exp(-t * 35.0)
 		arr[i] = (noise * 0.65 + mech * 0.45) * env
+	return _make_wav(arr)
+
+
+## Rifle: sharp crack, low body thump and a short room tail. AK = deeper and harder.
+func _synth_rifle(body_hz: float, duration: float, weight: float) -> AudioStreamWAV:
+	var count := int(SAMPLE_RATE * duration)
+	var arr := PackedFloat32Array()
+	arr.resize(count)
+	var lp := 0.0
+	for i in count:
+		var t := float(i) / float(SAMPLE_RATE)
+		var crack := (randf() * 2.0 - 1.0) * exp(-t * 90.0)
+		lp = lerpf(lp, randf() * 2.0 - 1.0, 0.18)
+		var tail := lp * exp(-t * 14.0) * 0.8
+		var thump := sin(2.0 * PI * body_hz * t * (1.0 - t * 1.5)) * exp(-t * 28.0) * weight
+		arr[i] = clampf(crack * 0.7 + tail + thump * 0.6, -1.0, 1.0) * 0.9
 	return _make_wav(arr)
 
 

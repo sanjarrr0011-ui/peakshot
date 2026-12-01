@@ -4,8 +4,15 @@ extends RefCounted
 
 const MAX_DECALS := 48
 
+const MAX_HOLES := 80
+const MAX_SHELLS := 30
+
 static var _splat_tex: ImageTexture
+static var _hole_tex: ImageTexture
+static var _flash_tex: ImageTexture
 static var _decals: Array[Node3D] = []
+static var _holes: Array[Node3D] = []
+static var _shells: Array[Node3D] = []
 
 
 ## Round-ish blood splat with ragged edges and droplets, generated once.
@@ -157,9 +164,235 @@ static func damage_number(parent: Node, pos: Vector3, amount: int, headshot: boo
 	tw.chain().tween_callback(l.queue_free)
 
 
-## Removes all blood splats (called when a match ends / restarts).
+## Removes all blood splats, bullet holes and shells (called when a match ends / restarts).
 static func clear() -> void:
-	for d: Node3D in _decals:
-		if is_instance_valid(d):
-			d.queue_free()
-	_decals.clear()
+	for list: Array[Node3D] in [_decals, _holes, _shells]:
+		for d: Node3D in list:
+			if is_instance_valid(d):
+				d.queue_free()
+		list.clear()
+
+
+# --- Bullet impacts ----------------------------------------------------------
+
+## Dark bullet hole with a scorched, cracked rim, generated once.
+static func hole_texture() -> ImageTexture:
+	if _hole_tex != null:
+		return _hole_tex
+	var n := 64
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	var c := Vector2(n, n) * 0.5
+	var cracks: Array[float] = []
+	for i in 6:
+		cracks.append(randf() * TAU)
+	for y in n:
+		for x in n:
+			var p := Vector2(x, y) - c
+			var r := p.length() / (n * 0.5)
+			var ang := atan2(p.y, p.x)
+			var col := Color(0, 0, 0, 0)
+			if r < 0.16:
+				col = Color(0.02, 0.02, 0.02, 1.0)                      # the hole
+			elif r < 0.42:
+				var k := (r - 0.16) / 0.26
+				col = Color(0.08, 0.07, 0.06, (1.0 - k) * 0.85)          # scorch ring
+			for ca: float in cracks:
+				var da := absf(wrapf(ang - ca, -PI, PI))
+				if r < 0.85 and da < 0.07 * (1.0 - r):
+					col = Color(0.05, 0.05, 0.05, maxf(col.a, 0.7 * (1.0 - r)))
+			img.set_pixel(x, y, col)
+	_hole_tex = ImageTexture.create_from_image(img)
+	return _hole_tex
+
+
+## Bullet hole decal on a surface whose outward normal is `normal`.
+static func bullet_hole(parent: Node3D, pos: Vector3, normal: Vector3) -> void:
+	var d := Decal.new()
+	d.texture_albedo = hole_texture()
+	var sz := randf_range(0.11, 0.16)
+	d.size = Vector3(sz, 0.12, sz)
+	d.cull_mask = 1
+	parent.add_child(d)
+	d.global_transform = Transform3D(_surface_basis(normal), pos + normal.normalized() * 0.01)
+	_holes.append(d)
+	while _holes.size() > MAX_HOLES:
+		var old: Node3D = _holes.pop_front()
+		if is_instance_valid(old):
+			old.queue_free()
+
+
+static func _surface_basis(normal: Vector3) -> Basis:
+	var up := normal.normalized()
+	var ref := Vector3.FORWARD if absf(up.dot(Vector3.FORWARD)) < 0.9 else Vector3.RIGHT
+	var x := ref.cross(up).normalized()
+	var z := x.cross(up).normalized()
+	return Basis(x, up, z).rotated(up, randf() * TAU)
+
+
+## Albedo of whatever a bullet hit (for dust that matches the wall), grey if unknown.
+static func surface_color(collider: Object) -> Color:
+	var node := collider as Node
+	if node != null:
+		for child in node.get_children():
+			var mi := child as MeshInstance3D
+			if mi != null and mi.material_override is StandardMaterial3D:
+				return (mi.material_override as StandardMaterial3D).albedo_color
+	return Color(0.55, 0.55, 0.55)
+
+
+## Puff of dust and chips in the wall's colour, blown out of the surface.
+static func impact_dust(parent: Node3D, pos: Vector3, normal: Vector3, color: Color) -> void:
+	var p := CPUParticles3D.new()
+	p.one_shot = true
+	p.explosiveness = 0.9
+	p.amount = 12
+	p.lifetime = 0.7
+	p.direction = normal
+	p.spread = 30.0
+	p.initial_velocity_min = 0.8
+	p.initial_velocity_max = 2.4
+	p.gravity = Vector3(0.0, -2.5, 0.0)
+	p.damping_min = 2.0
+	p.damping_max = 4.0
+	p.scale_amount_min = 0.6
+	p.scale_amount_max = 1.6
+	var curve := Curve.new()
+	curve.add_point(Vector2(0.0, 0.5))
+	curve.add_point(Vector2(0.3, 1.0))
+	curve.add_point(Vector2(1.0, 0.0))
+	p.scale_amount_curve = curve
+	var m := SphereMesh.new()
+	m.radius = 0.06
+	m.height = 0.12
+	m.radial_segments = 6
+	m.rings = 3
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.vertex_color_use_as_albedo = true
+	m.material = mat
+	p.mesh = m
+	var dust := color.lerp(Color(0.8, 0.78, 0.72), 0.35)
+	var grad := Gradient.new()
+	grad.set_color(0, Color(dust.r, dust.g, dust.b, 0.75))
+	grad.set_color(1, Color(dust.r, dust.g, dust.b, 0.0))
+	p.color_ramp = grad
+	parent.add_child(p)
+	p.global_position = pos + normal * 0.03
+	p.emitting = true
+	# Heavier chips that fall.
+	var chips := CPUParticles3D.new()
+	chips.one_shot = true
+	chips.explosiveness = 1.0
+	chips.amount = 6
+	chips.lifetime = 0.6
+	chips.direction = normal
+	chips.spread = 55.0
+	chips.initial_velocity_min = 2.0
+	chips.initial_velocity_max = 4.5
+	chips.gravity = Vector3(0.0, -14.0, 0.0)
+	var cm := BoxMesh.new()
+	cm.size = Vector3(0.025, 0.025, 0.025)
+	var cmat := StandardMaterial3D.new()
+	cmat.albedo_color = color.darkened(0.25)
+	cm.material = cmat
+	chips.mesh = cm
+	parent.add_child(chips)
+	chips.global_position = pos + normal * 0.03
+	chips.emitting = true
+	var tw := p.create_tween()
+	tw.tween_interval(1.0)
+	tw.tween_callback(p.queue_free)
+	tw.tween_callback(chips.queue_free)
+
+
+# --- Shells & muzzle flash -----------------------------------------------------
+
+## A brass casing kicked out of the gun: it flies, tumbles, bounces and lies there a while.
+static func shell(parent: Node3D, pos: Vector3, dir: Vector3, big: bool) -> void:
+	var body := RigidBody3D.new()
+	body.collision_layer = 0
+	body.collision_mask = 1
+	body.mass = 0.02
+	var pm := PhysicsMaterial.new()
+	pm.bounce = 0.35
+	pm.friction = 0.8
+	body.physics_material_override = pm
+	var shape := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(0.025, 0.025, 0.06 if big else 0.045)
+	shape.shape = box
+	body.add_child(shape)
+	var mi := MeshInstance3D.new()
+	var cyl := CylinderMesh.new()
+	cyl.top_radius = 0.008 if big else 0.006
+	cyl.bottom_radius = cyl.top_radius
+	cyl.height = 0.06 if big else 0.045
+	cyl.radial_segments = 8
+	cyl.rings = 1
+	mi.mesh = cyl
+	mi.rotation.x = PI * 0.5
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.85, 0.62, 0.22)
+	mat.metallic = 0.9
+	mat.roughness = 0.3
+	mi.material_override = mat
+	body.add_child(mi)
+	parent.add_child(body)
+	body.global_position = pos
+	body.linear_velocity = dir * randf_range(2.2, 3.4) + Vector3(randf_range(-0.3, 0.3), randf_range(0.0, 0.6), randf_range(-0.3, 0.3))
+	body.angular_velocity = Vector3(randf_range(-20, 20), randf_range(-20, 20), randf_range(-20, 20))
+	_shells.append(body)
+	while _shells.size() > MAX_SHELLS:
+		var old: Node3D = _shells.pop_front()
+		if is_instance_valid(old):
+			old.queue_free()
+
+
+static func flash_texture() -> ImageTexture:
+	if _flash_tex != null:
+		return _flash_tex
+	var n := 64
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	var c := Vector2(n, n) * 0.5
+	for y in n:
+		for x in n:
+			var p := (Vector2(x, y) - c) / (n * 0.5)
+			var r := p.length()
+			var ang := atan2(p.y, p.x)
+			var spikes := pow(absf(cos(ang * 3.0)), 6.0) * 0.6 + 0.3
+			var a := clampf((spikes - r) / 0.25, 0.0, 1.0)
+			var core := clampf(1.0 - r / 0.35, 0.0, 1.0)
+			img.set_pixel(x, y, Color(1.0, 0.75 + core * 0.25, 0.35 + core * 0.6, a))
+	_flash_tex = ImageTexture.create_from_image(img)
+	return _flash_tex
+
+
+## Bright star of fire at the muzzle, a frame or two long.
+static func muzzle_flash(parent: Node3D, pos: Vector3, dir: Vector3, size: float) -> void:
+	var mi := MeshInstance3D.new()
+	var q := QuadMesh.new()
+	q.size = Vector2(size, size)
+	mi.mesh = q
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	mat.albedo_texture = flash_texture()
+	mat.albedo_color = Color(1.0, 0.9, 0.7, 1.0)
+	mi.material_override = mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(mi)
+	mi.global_position = pos
+	mi.rotate_object_local(Vector3.FORWARD, randf() * TAU)
+	# A second, stretched flame along the barrel.
+	var side := mi.duplicate() as MeshInstance3D
+	parent.add_child(side)
+	side.global_position = pos + dir * size * 0.35
+	side.scale = Vector3(0.7, 0.7, 0.7)
+	var tw := mi.create_tween().set_parallel(true)
+	tw.tween_property(mat, "albedo_color:a", 0.0, 0.05)
+	tw.tween_property(mi, "scale", Vector3(1.4, 1.4, 1.4), 0.05)
+	tw.chain().tween_callback(mi.queue_free)
+	tw.chain().tween_callback(side.queue_free)

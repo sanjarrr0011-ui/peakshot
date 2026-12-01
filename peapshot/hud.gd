@@ -14,6 +14,8 @@ const WEAPONS := [
 	{"slot": 5, "name": "SMG", "id": 4},
 	{"slot": 6, "name": "SHOTGUN", "id": 5},
 	{"slot": 7, "name": "SCOUT", "id": 6},
+	{"slot": 8, "name": "AK", "id": 7},
+	{"slot": 9, "name": "M4", "id": 8},
 ]
 
 var _hp_bar: ProgressBar
@@ -400,8 +402,8 @@ func _build_crosshair(root: Control) -> void:
 func _build_weapon_bar(root: Control) -> void:
 	var bar := HBoxContainer.new()
 	bar.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-	bar.offset_left = -340
-	bar.offset_right = 340
+	bar.offset_left = -430
+	bar.offset_right = 430
 	bar.offset_top = -68
 	bar.offset_bottom = -22
 	bar.add_theme_constant_override("separation", 6)

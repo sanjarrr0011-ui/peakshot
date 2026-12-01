@@ -39,6 +39,9 @@ const W_DEAGLE := 3     # Desert Eagle: 1-tap headshot cannon
 const W_SMG := 4        # SMG: high fire rate spray
 const W_SHOTGUN := 5    # Shotgun: multi-pellet close range
 const W_SCOUT := 6      # SSG 08: mobile sniper, 1-tap headshot
+const W_RIFLE := 7      # AK: auto rifle, 1-tap headshot, learnable spray
+const W_CARBINE := 8    # M4: faster, softer auto rifle
+const WEAPON_COUNT := 9
 
 # AWM / AWP
 const AWM_MAG := 5
@@ -79,13 +82,25 @@ const SCOUT_RESERVE := 40
 const SCOUT_RELOAD_TIME := 2.1
 const SCOUT_SPEED_MULT := 1.04
 
+# Auto rifles
+const RIFLE_MAG := 30
+const RIFLE_RESERVE := 90
+const RIFLE_RELOAD_TIME := 2.5
+const RIFLE_SPEED_MULT := 0.96
+const CARBINE_MAG := 30
+const CARBINE_RESERVE := 90
+const CARBINE_RELOAD_TIME := 3.0
+const CARBINE_SPEED_MULT := 0.98
+
 const DEFAULT_MAG := {
 	W_AWM: AWM_MAG, W_KNIFE: -1, W_GLOCK: GLOCK_MAG, W_DEAGLE: DEAGLE_MAG,
 	W_SMG: SMG_MAG, W_SHOTGUN: SHOTGUN_MAG, W_SCOUT: SCOUT_MAG,
+	W_RIFLE: RIFLE_MAG, W_CARBINE: CARBINE_MAG,
 }
 const DEFAULT_RESERVE := {
 	W_AWM: AWM_RESERVE, W_KNIFE: -1, W_GLOCK: GLOCK_RESERVE, W_DEAGLE: DEAGLE_RESERVE,
 	W_SMG: SMG_RESERVE, W_SHOTGUN: SHOTGUN_RESERVE, W_SCOUT: SCOUT_RESERVE,
+	W_RIFLE: RIFLE_RESERVE, W_CARBINE: CARBINE_RESERVE,
 }
 
 # --- Sniper Zooms (AWM has dual zoom 38° & 16°; Scout has 35°) ------------
@@ -221,6 +236,8 @@ func reload_time() -> float:
 		W_SMG: return SMG_RELOAD_TIME
 		W_SHOTGUN: return SHOTGUN_RELOAD_TIME
 		W_SCOUT: return SCOUT_RELOAD_TIME
+		W_RIFLE: return RIFLE_RELOAD_TIME
+		W_CARBINE: return CARBINE_RELOAD_TIME
 		_: return AWM_RELOAD_TIME
 
 
@@ -379,6 +396,8 @@ func _speed_mult() -> float:
 		W_SMG: return SMG_SPEED_MULT
 		W_SHOTGUN: return SHOTGUN_SPEED_MULT
 		W_SCOUT: return SCOUT_SPEED_MULT
+		W_RIFLE: return RIFLE_SPEED_MULT
+		W_CARBINE: return CARBINE_SPEED_MULT
 		_: return AWM_SPEED_MULT
 
 
@@ -392,6 +411,8 @@ func weapon_name() -> String:
 		W_SMG: return "SMG"
 		W_SHOTGUN: return "SHOTGUN"
 		W_SCOUT: return "SCOUT"
+		W_RIFLE: return "AK"
+		W_CARBINE: return "M4"
 		_: return "AWM"
 
 
@@ -568,13 +589,25 @@ func current_spread() -> float:
 func _shot_direction() -> Vector3:
 	var d := get_aim_direction()
 	if camera != null:
-		return d
+		var rest := 1.0 - view_frac()
+		if rest <= 0.001:
+			return d
+		var cam_right := camera.global_transform.basis.x
+		return d.rotated(cam_right, _punch.x * rest).rotated(Vector3.UP, _punch.y * rest).normalized()
 	var right := d.cross(Vector3.UP)
 	if right.length_squared() < 0.0001:
 		return d
 	right = right.normalized()
 	var follow := _recoil_follow()
 	return d.rotated(right, _punch.x * follow).rotated(Vector3.UP, _punch.y * follow).normalized()
+
+
+## Share of the recoil punch the camera shows (rifles: half, like CS, so the
+## crosshair lies and the spray has to be learned). Bullets always get all of it.
+func view_frac() -> float:
+	if weapon == W_KNIFE:
+		return 1.0
+	return float(Stats.get_stats(weapon).get("view_frac", 1.0))
 
 
 ## How much of the view punch moves the bot's bullets (1 = no recoil control at all).
@@ -606,14 +639,14 @@ func _shoot(s: Dictionary) -> void:
 	var any_kill := false
 	for i in int(s["pellets"]):
 		var dir := _cone(base_dir, inacc)
-		var res := _ray(origin, origin + dir * shot_range)
-		if i == 0:
-			_tracer(origin, dir, res, shot_range)
-		var info := _resolve_hit(res, s, origin)
+		var info := _fire_bullet(origin, dir, shot_range, s, i == 0)
 		any_hit = any_hit or bool(info["hit"])
 		any_head = any_head or bool(info["head"])
 		any_kill = any_kill or bool(info["killed"])
 	_spawn_muzzle_flash(origin, base_dir)
+	var parent3d := get_parent() as Node3D
+	if parent3d != null and weapon != W_SHOTGUN:
+		Fx.shell(parent3d, _shell_origin(origin, base_dir), _shell_dir(base_dir), weapon == W_AWM or weapon == W_SCOUT)
 	shot.emit(any_hit, any_head, any_kill)
 
 	# The bullet has left: now the gun kicks and gets less accurate.
@@ -625,6 +658,72 @@ func _shoot(s: Dictionary) -> void:
 		set_zoom(0)
 	_commit_ammo()
 	_emit_weapon()
+
+
+## One bullet: flies, punches through thin walls/crates (losing damage each time,
+## see "pen" in weapon_stats.gd) and stops in the first body or thick wall.
+func _fire_bullet(origin: Vector3, dir: Vector3, shot_range: float, s: Dictionary, tracer: bool) -> Dictionary:
+	var result := {"hit": false, "head": false, "killed": false}
+	var from := origin
+	var left := shot_range
+	var mult := 1.0
+	var pen := float(s.get("pen", 0.0))
+	for _layer in 3:
+		var res := _ray(from, from + dir * left)
+		if tracer:
+			_tracer(from, dir, res, left)
+		var info := _resolve_hit(res, s, origin, mult)
+		if bool(info["hit"]):
+			return info
+		if res.is_empty() or not bool(info.get("wall", false)):
+			return result
+		var hit_pos: Vector3 = res["position"]
+		var thick := _solid_thickness(res, dir)
+		if thick < 0.0 or thick > pen:
+			return result
+		var exit := hit_pos + dir * thick
+		var parent := get_parent() as Node3D
+		if parent != null:
+			Fx.bullet_hole(parent, exit, dir)
+		mult *= lerpf(0.3, 0.85, 1.0 - thick / maxf(pen, 0.01))
+		left -= from.distance_to(exit)
+		from = exit + dir * 0.02
+		if left <= 0.5:
+			return result
+	return result
+
+
+## How much solid the ray crosses inside the box it hit (metres), or -1 if unknown.
+func _solid_thickness(res: Dictionary, dir: Vector3) -> float:
+	var body := res.get("collider") as CollisionObject3D
+	if body == null:
+		return -1.0
+	var owner_id := body.shape_find_owner(int(res.get("shape", 0)))
+	var cs := body.shape_owner_get_owner(owner_id) as CollisionShape3D
+	if cs == null or not (cs.shape is BoxShape3D):
+		return -1.0
+	var half := (cs.shape as BoxShape3D).size * 0.5
+	var inv := cs.global_transform.affine_inverse()
+	var o: Vector3 = inv * (res["position"] as Vector3)
+	var d: Vector3 = inv.basis * dir
+	var t_exit := INF
+	for a in 3:
+		if absf(d[a]) > 0.00001:
+			var bound := half[a] if d[a] > 0.0 else -half[a]
+			t_exit = minf(t_exit, (bound - o[a]) / d[a])
+	return t_exit if t_exit < INF else -1.0
+
+
+func _shell_origin(origin: Vector3, dir: Vector3) -> Vector3:
+	var right := dir.cross(Vector3.UP).normalized()
+	if camera != null:
+		return origin + dir * 0.45 + right * 0.2 - Vector3.UP * 0.12
+	return origin + dir * 0.4 + right * 0.15 - Vector3.UP * 0.2
+
+
+func _shell_dir(dir: Vector3) -> Vector3:
+	var right := dir.cross(Vector3.UP).normalized()
+	return (right * 1.0 + Vector3.UP * 0.6 - dir * 0.2).normalized()
 
 
 func _fire_knife() -> void:
@@ -649,6 +748,14 @@ func _spawn_muzzle_flash(origin: Vector3, dir: Vector3) -> void:
 	flash.omni_range = 3.5
 	parent.add_child(flash)
 	flash.global_position = origin + dir * 0.7
+	if parent is Node3D and weapon != W_KNIFE:
+		var right := dir.cross(Vector3.UP).normalized()
+		var muzzle := origin + dir * 0.7
+		if camera != null:
+			# Roughly where the view-model's barrel ends (lower right of the screen).
+			muzzle = origin + dir * 0.95 + right * 0.17 - camera.global_transform.basis.y * 0.13
+		var big := weapon == W_AWM or weapon == W_SHOTGUN or weapon == W_DEAGLE
+		Fx.muzzle_flash(parent as Node3D, muzzle, dir, 0.42 if big else 0.3)
 	var tw := flash.create_tween()
 	tw.tween_property(flash, "light_energy", 0.0, 0.06)
 	tw.tween_callback(flash.queue_free)
@@ -711,7 +818,7 @@ func _ray_excludes() -> Array[RID]:
 	return ex
 
 
-func _resolve_hit(res: Dictionary, s: Dictionary, origin: Vector3) -> Dictionary:
+func _resolve_hit(res: Dictionary, s: Dictionary, origin: Vector3, dmg_mult: float = 1.0) -> Dictionary:
 	var none := {"hit": false, "head": false, "killed": false}
 	if res.is_empty():
 		return none
@@ -727,7 +834,7 @@ func _resolve_hit(res: Dictionary, s: Dictionary, origin: Vector3) -> Dictionary
 		return none
 	if target is Actor and target.has_method("take_damage"):
 		var victim := target as Actor
-		var dmg := maxi(int(round(_damage_for(s, victim, hit_pos, origin, is_head))), 1)
+		var dmg := maxi(int(round(_damage_for(s, victim, hit_pos, origin, is_head) * dmg_mult)), 1)
 		var was_alive := victim.alive
 		victim.take_damage(dmg, is_head, global_position, self)
 		var dir := (hit_pos - origin).normalized()
@@ -741,7 +848,8 @@ func _resolve_hit(res: Dictionary, s: Dictionary, origin: Vector3) -> Dictionary
 				Fx.damage_number(parent, hit_pos, dmg, is_head, not victim.alive)
 		return {"hit": true, "head": is_head, "killed": was_alive and not victim.alive}
 	else:
-		_spawn_wall_impact(hit_pos, hit_normal)
+		_spawn_wall_impact(hit_pos, hit_normal, collider)
+		return {"hit": false, "head": false, "killed": false, "wall": not s.has("back_damage")}
 	return none
 
 
@@ -791,10 +899,13 @@ func _spawn_hit_spark(pos: Vector3, is_head: bool) -> void:
 	tw.tween_callback(particles.queue_free)
 
 
-func _spawn_wall_impact(pos: Vector3, normal: Vector3) -> void:
+func _spawn_wall_impact(pos: Vector3, normal: Vector3, collider: Object = null) -> void:
 	var parent := get_parent()
 	if parent == null:
 		return
+	if parent is Node3D:
+		Fx.bullet_hole(parent as Node3D, pos, normal)
+		Fx.impact_dust(parent as Node3D, pos, normal, Fx.surface_color(collider))
 	var particles := CPUParticles3D.new()
 	particles.direction = normal
 	particles.emitting = true
@@ -834,6 +945,10 @@ func take_damage(amount: int, is_head: bool, from_pos: Vector3, attacker: Actor 
 	push.y = 0.0
 	last_hit_dir = push.normalized() if push.length() > 0.01 else -global_transform.basis.z
 	_tag_t = TAG_TIME
+	# Every hit shoves you away from the shooter (big guns shove hard).
+	var shove := clampf(float(amount) * 0.045, 0.4, 4.5)
+	velocity.x += last_hit_dir.x * shove
+	velocity.z += last_hit_dir.z * shove
 	hp = maxi(hp - amount, 0)
 	health_changed.emit(hp, MAX_HP)
 	_on_damaged(is_head, from_pos)
@@ -871,7 +986,7 @@ func reset_actor(pos: Vector3, yaw: float) -> void:
 	velocity = Vector3.ZERO
 	global_position = pos
 	rotation = Vector3(0.0, yaw, 0.0)
-	weapon = W_AWM
+	weapon = _spawn_weapon()
 	reloading = false
 	_reset_ammo()
 	zoom_level = 0
@@ -909,6 +1024,7 @@ func wants_use() -> bool:
 
 
 # Virtual methods for subclasses
+func _spawn_weapon() -> int: return W_RIFLE
 func _on_died() -> void: pass
 func _on_respawn() -> void: pass
 func _want_use() -> bool: return false

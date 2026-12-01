@@ -86,7 +86,13 @@ func _ready() -> void:
 	display_name = str(opponent.get("name", "Bot"))
 	_strafe = 1.0 if randf() < 0.5 else -1.0
 	var r := randf()
-	_favorite = W_AWM if r < 0.35 else (W_SCOUT if r < 0.6 else (W_DEAGLE if r < 0.8 else W_SMG))
+	# Most bots play rifles, as in CS; a few are snipers or eco players.
+	if r < 0.32: _favorite = W_RIFLE
+	elif r < 0.55: _favorite = W_CARBINE
+	elif r < 0.70: _favorite = W_AWM
+	elif r < 0.80: _favorite = W_SCOUT
+	elif r < 0.90: _favorite = W_DEAGLE
+	else: _favorite = W_SMG
 	_build_body()
 	_build_nameplate()
 
@@ -248,6 +254,10 @@ func _set_skill(react: float, flick: float, track: float, lead: float, head: flo
 	hop_chance = hop
 
 
+func _spawn_weapon() -> int:
+	return _favorite
+
+
 func _recoil_follow() -> float:
 	return 1.0 - recoil_control
 
@@ -261,6 +271,8 @@ func _knockback_distance() -> float:
 		"AWM": d = 2.6
 		"SHOTGUN": d = 2.4
 		"SCOUT": d = 1.8
+		"AK": d = 1.3
+		"M4": d = 1.1
 		"DEAGLE": d = 1.4
 		"SMG", "GLOCK": d = 0.7
 		"KNIFE": d = 0.5
@@ -496,6 +508,7 @@ func _combat(delta: float) -> Vector3:
 	if not reloading:
 		_weapon_wish = _choose_weapon(dist)
 
+	var auto := weapon == W_SMG or weapon == W_RIFLE or weapon == W_CARBINE
 	var precise := weapon == W_AWM or weapon == W_SCOUT or weapon == W_DEAGLE or weapon == W_GLOCK
 	var err := _aim_point.distance_to(_target_point)
 	var aim_ok := err < _tolerance() * _patience and _facing_error() < deg_to_rad(12.0)
@@ -506,7 +519,7 @@ func _combat(delta: float) -> Vector3:
 		wish = (-to_p + side * _strafe * 0.6).normalized()
 	elif weapon == W_KNIFE or weapon == W_SHOTGUN:
 		wish = (to_p + side * _strafe * 0.45).normalized()
-	elif precise or (weapon == W_SMG and dist > 9.0):
+	elif precise or (auto and dist > 9.0):
 		# Peek-strafe, and counter-strafe (stop dead) once the shot is lined up.
 		if aim_ok and _react_t <= 0.05 and _fire_cd <= 0.05:
 			wish = _counter_strafe()
@@ -524,15 +537,17 @@ func _combat(delta: float) -> Vector3:
 			_strafe = -_strafe
 
 	# Crouch to spray at range (tighter spread, smaller head).
-	_crouch = weapon == W_SMG and dist > 8.0 and recoil_control > 0.3 and not reloading
+	_crouch = auto and dist > 8.0 and recoil_control > 0.3 and not reloading
 
 	if _react_t <= 0.0 and aim_ok and not reloading and _fire_cd <= 0.0 and ammo != 0:
 		var steady := Vector2(velocity.x, velocity.z).length() < BASE_SPEED * _speed_mult() * 0.36
-		if weapon == W_SMG:
+		if auto:
 			if _burst_pause <= 0.0:
 				_fire = true
 				_burst += 1
-				var max_burst := 30 if dist < 9.0 else int(lerpf(3.0, 8.0, recoil_control))
+				# Rifles: spray up close, tap / short bursts at range.
+				var far_burst := lerpf(3.0, 8.0, recoil_control) if weapon == W_SMG else lerpf(1.0, 5.0, recoil_control)
+				var max_burst := 30 if dist < 9.0 else int(far_burst)
 				if _burst >= max_burst:
 					_burst = 0
 					_burst_pause = randf_range(0.22, 0.36)
@@ -558,6 +573,8 @@ func _tolerance() -> float:
 			return 0.20 if _aim_head else 0.30
 		W_SMG:
 			return 0.45
+		W_RIFLE, W_CARBINE:
+			return 0.32 if _aim_head else 0.4
 		W_SHOTGUN:
 			return 1.0
 		_:
@@ -593,7 +610,10 @@ func _choose_weapon(dist: float) -> int:
 	if _switch_cd > 0.0:
 		return -1
 	var want := _favorite
-	if dist < 2.5:
+	var rifle := _favorite == W_RIFLE or _favorite == W_CARBINE
+	if rifle and _has_ammo(_favorite) and dist >= 2.5:
+		want = _favorite
+	elif dist < 2.5:
 		want = W_SHOTGUN if _has_ammo(W_SHOTGUN) else W_KNIFE
 	elif dist < 6.5:
 		want = W_SHOTGUN
@@ -608,7 +628,7 @@ func _choose_weapon(dist: float) -> int:
 		for e: float in [2.5, 6.5, 13.0, 22.0]:
 			if absf(dist - e) < 1.5:
 				return -1
-	for w: int in [want, W_DEAGLE, W_GLOCK, W_SMG, W_SCOUT, W_KNIFE]:
+	for w: int in [want, W_RIFLE, W_CARBINE, W_DEAGLE, W_GLOCK, W_SMG, W_SCOUT, W_KNIFE]:
 		if _has_ammo(w):
 			if w == weapon:
 				return -1

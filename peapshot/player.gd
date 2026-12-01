@@ -15,6 +15,10 @@ var _deagle_root: Node3D
 var _smg_root: Node3D
 var _shotgun_root: Node3D
 var _scout_root: Node3D
+var _ak_root: Node3D
+var _m4_root: Node3D
+var _wood_mat: StandardMaterial3D
+var _shake := 0.0
 var _body_mat: StandardMaterial3D
 var _accent_mat: StandardMaterial3D
 var _dark_mat: StandardMaterial3D
@@ -74,6 +78,8 @@ func _build_viewmodel() -> void:
 	_build_smg()
 	_build_shotgun()
 	_build_knife()
+	_build_ak()
+	_build_m4()
 
 
 func _build_awm() -> void:
@@ -240,6 +246,55 @@ func _build_scout() -> void:
 	_box(_scout_root, Vector3(0.07, 0.08, 0.12), Vector3(-0.03, -0.03, -0.30), _hand_mat)
 
 
+func _build_ak() -> void:
+	_wood_mat = StandardMaterial3D.new()
+	_wood_mat.albedo_color = Color(0.36, 0.19, 0.08)
+	_wood_mat.roughness = 0.55
+	_ak_root = Node3D.new()
+	_ak_root.position = Vector3(0.30, -0.25, -0.62)
+	_ak_root.rotation_degrees = Vector3(0.0, 5.0, 0.0)
+	_viewmodel.add_child(_ak_root)
+	# Stamped receiver + dust cover, wooden handguard and stock, curved mag.
+	_box(_ak_root, Vector3(0.062, 0.085, 0.38), Vector3(0.0, 0.0, 0.04), _dark_mat)
+	_box(_ak_root, Vector3(0.054, 0.03, 0.34), Vector3(0.0, 0.055, 0.05), _accent_mat)          # dust cover
+	_box(_ak_root, Vector3(0.06, 0.06, 0.22), Vector3(0.0, -0.005, -0.27), _wood_mat)          # lower handguard
+	_box(_ak_root, Vector3(0.045, 0.03, 0.18), Vector3(0.0, 0.045, -0.26), _wood_mat)          # upper handguard
+	_cyl(_ak_root, 0.015, 0.40, Vector3(0.0, 0.012, -0.50), _dark_mat)                         # barrel
+	_cyl(_ak_root, 0.012, 0.28, Vector3(0.0, 0.058, -0.38), _dark_mat)                         # gas tube
+	_box(_ak_root, Vector3(0.012, 0.05, 0.02), Vector3(0.0, 0.048, -0.62), _dark_mat)          # front sight
+	_cyl(_ak_root, 0.02, 0.06, Vector3(0.0, 0.012, -0.72), _accent_mat)                        # muzzle brake
+	_box(_ak_root, Vector3(0.03, 0.03, 0.06), Vector3(0.0, 0.075, -0.08), _dark_mat)           # rear sight
+	_box(_ak_root, Vector3(0.04, 0.17, 0.07), Vector3(0.0, -0.13, -0.06), _accent_mat, Vector3(-0.35, 0.0, 0.0))   # curved mag
+	_box(_ak_root, Vector3(0.04, 0.09, 0.065), Vector3(0.0, -0.22, -0.12), _accent_mat, Vector3(-0.65, 0.0, 0.0))
+	_box(_ak_root, Vector3(0.032, 0.12, 0.055), Vector3(0.0, -0.10, 0.13), _dark_mat, Vector3(0.3, 0.0, 0.0))     # grip
+	_box(_ak_root, Vector3(0.05, 0.08, 0.26), Vector3(0.0, -0.025, 0.36), _wood_mat, Vector3(0.12, 0.0, 0.0))     # stock
+	_box(_ak_root, Vector3(0.052, 0.11, 0.03), Vector3(0.0, -0.05, 0.49), _dark_mat)          # butt plate
+	_box(_ak_root, Vector3(0.074, 0.084, 0.105), Vector3(0.0, -0.09, 0.15), _hand_mat)
+	_box(_ak_root, Vector3(0.08, 0.088, 0.13), Vector3(-0.03, -0.03, -0.28), _hand_mat)
+
+
+func _build_m4() -> void:
+	_m4_root = Node3D.new()
+	_m4_root.position = Vector3(0.30, -0.25, -0.60)
+	_m4_root.rotation_degrees = Vector3(0.0, 5.0, 0.0)
+	_viewmodel.add_child(_m4_root)
+	# Flat-top receiver with rail, quad-rail handguard, straight mag, carry handle sight, tube stock.
+	_box(_m4_root, Vector3(0.058, 0.09, 0.34), Vector3(0.0, 0.0, 0.04), _body_mat)
+	_box(_m4_root, Vector3(0.03, 0.018, 0.50), Vector3(0.0, 0.056, -0.04), _dark_mat)          # top rail
+	_box(_m4_root, Vector3(0.066, 0.07, 0.26), Vector3(0.0, 0.008, -0.27), _dark_mat)          # handguard
+	_cyl(_m4_root, 0.014, 0.34, Vector3(0.0, 0.012, -0.52), _accent_mat)                       # barrel
+	_cyl(_m4_root, 0.024, 0.09, Vector3(0.0, 0.012, -0.72), _dark_mat)                         # suppressor-ish flash hider
+	_box(_m4_root, Vector3(0.03, 0.05, 0.03), Vector3(0.0, 0.085, -0.34), _dark_mat)           # front sight
+	_box(_m4_root, Vector3(0.036, 0.04, 0.08), Vector3(0.0, 0.085, 0.06), _accent_mat)         # red-dot body
+	_cyl(_m4_root, 0.016, 0.01, Vector3(0.0, 0.092, 0.02), _glass_mat)
+	_box(_m4_root, Vector3(0.036, 0.17, 0.065), Vector3(0.0, -0.13, -0.05), _dark_mat, Vector3(-0.12, 0.0, 0.0))  # mag
+	_box(_m4_root, Vector3(0.032, 0.12, 0.055), Vector3(0.0, -0.10, 0.13), _dark_mat, Vector3(0.3, 0.0, 0.0))     # grip
+	_cyl(_m4_root, 0.02, 0.20, Vector3(0.0, 0.0, 0.32), _dark_mat)                             # buffer tube
+	_box(_m4_root, Vector3(0.05, 0.11, 0.14), Vector3(0.0, -0.03, 0.40), _body_mat)            # stock
+	_box(_m4_root, Vector3(0.074, 0.084, 0.105), Vector3(0.0, -0.09, 0.15), _hand_mat)
+	_box(_m4_root, Vector3(0.08, 0.088, 0.13), Vector3(-0.03, -0.035, -0.28), _hand_mat)
+
+
 func _box(parent: Node3D, size: Vector3, pos: Vector3, mat: Material, rot: Vector3 = Vector3.ZERO) -> MeshInstance3D:
 	var mi := MeshInstance3D.new()
 	var m := BoxMesh.new()
@@ -292,6 +347,7 @@ func _on_weapon_changed(_w_name: String, _a: int, _r: int, _is_melee: bool) -> v
 	var roots := {
 		W_AWM: _awm_root, W_KNIFE: _knife_root, W_GLOCK: _glock_root,
 		W_DEAGLE: _deagle_root, W_SMG: _smg_root, W_SHOTGUN: _shotgun_root, W_SCOUT: _scout_root,
+		W_RIFLE: _ak_root, W_CARBINE: _m4_root,
 	}
 	for w in roots:
 		var root: Node3D = roots[w]
@@ -325,9 +381,9 @@ func _input(event: InputEvent) -> void:
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
 			_rmb_just_pressed = true
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			equip((weapon + 1) % 7)
+			equip((weapon + 1) % WEAPON_COUNT)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			equip((weapon + 6) % 7)
+			equip((weapon + WEAPON_COUNT - 1) % WEAPON_COUNT)
 
 	# Direct number keys 1-7 and Q for instant weapon switching
 	if event is InputEventKey and event.pressed and not event.echo:
@@ -339,6 +395,8 @@ func _input(event: InputEvent) -> void:
 			KEY_5: equip(W_SMG)
 			KEY_6: equip(W_SHOTGUN)
 			KEY_7: equip(W_SCOUT)
+			KEY_8: equip(W_RIFLE)
+			KEY_9: equip(W_CARBINE)
 			KEY_Q: equip(_last_weapon)
 
 
@@ -361,8 +419,16 @@ func _update_aim(delta: float) -> void:
 	if camera != null:
 		# Aim punch from shooting (see Actor._punch) tilts the real view, and since
 		# bullets follow the camera the spray pattern is something you can learn and pull down.
-		camera.rotation.x = clampf(_pitch + _punch.x + _cam_flinch, -1.55, 1.55)
-		camera.rotation.y = _punch.y
+		# Rifles: the view only moves by part of the punch (view_frac), the bullets by all of it.
+		var vf := view_frac()
+		camera.rotation.x = clampf(_pitch + _punch.x * vf + _cam_flinch, -1.55, 1.55)
+		camera.rotation.y = _punch.y * vf
+		# Screen shake from your own shots and from getting hit.
+		_shake = maxf(_shake - delta * 4.0, 0.0)
+		var amp := _shake * _shake
+		camera.h_offset = randf_range(-1.0, 1.0) * amp * 0.03
+		camera.v_offset = randf_range(-1.0, 1.0) * amp * 0.03
+		camera.rotation.z = randf_range(-1.0, 1.0) * amp * 0.02 if alive else camera.rotation.z
 
 	# View-model sway & recoil recovery
 	_recoil = maxf(_recoil - delta * 6.5, 0.0)
@@ -387,6 +453,16 @@ func fire() -> void:
 		W_SMG: _recoil = 0.03
 		W_GLOCK: _recoil = 0.04
 		W_KNIFE: _recoil = -0.06
+		W_RIFLE: _recoil = 0.05
+		W_CARBINE: _recoil = 0.04
+	match weapon:
+		W_AWM: _shake = 1.0
+		W_SHOTGUN: _shake = 0.9
+		W_DEAGLE, W_SCOUT: _shake = 0.65
+		W_RIFLE: _shake = maxf(_shake, 0.5)
+		W_CARBINE: _shake = maxf(_shake, 0.42)
+		W_SMG: _shake = maxf(_shake, 0.35)
+		W_GLOCK: _shake = 0.3
 
 
 func equip(w: int) -> void:
@@ -397,6 +473,7 @@ func equip(w: int) -> void:
 
 func _on_damaged(is_head: bool, from_pos: Vector3) -> void:
 	_cam_flinch = randf_range(0.04, 0.07) if is_head else randf_range(0.02, 0.035)
+	_shake = maxf(_shake, 0.9 if is_head else 0.6)
 	var root := get_tree().current_scene
 	if root != null and root.has_node("HUD"):
 		var hud: Node = root.get_node("HUD")
@@ -456,7 +533,7 @@ func _notification(what: int) -> void:
 func _want_fire() -> bool:
 	if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED or not _has_focus:
 		return false
-	if weapon == W_KNIFE or weapon == W_SMG:
+	if weapon == W_KNIFE or weapon == W_SMG or weapon == W_RIFLE or weapon == W_CARBINE:
 		return Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or Input.is_action_pressed("shoot")
 	return _lmb_just_pressed or Input.is_action_just_pressed("shoot")
 
@@ -499,6 +576,7 @@ func _on_died() -> void:
 
 
 func _on_respawn() -> void:
+	_shake = 0.0
 	_cam_recoil = 0.0
 	_cam_flinch = 0.0
 	if _viewmodel != null:
