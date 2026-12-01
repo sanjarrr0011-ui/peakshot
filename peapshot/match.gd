@@ -1,0 +1,1303 @@
+extends Node
+## PeakShot match controller. Owns the world, the actors, the round flow of
+## every mode and the profile stat tracking.
+##   Duel     - 1v1 against a ranked rival, first to 3 rounds.
+##   Team DM  - 3v3 (you + 2 bots vs 3 bots) with respawns: first team to 20 kills,
+##              or the most kills when the 4 minute clock runs out.
+##   Bomb     - 3v3 rounds without respawn. Attackers plant the bomb on site A or B
+##              (hold E for 3 s), defenders defuse it (hold E for 5 s). Win by
+##              eliminating the other side, by the bomb exploding (attack) or by
+##              defusing / running out the clock (defence). Sides swap after 3 rounds,
+##              first to 4 rounds wins.
+
+const HudScript := preload("res://peapshot/hud.gd")
+const MenuScript := preload("res://peapshot/menu.gd")
+
+enum State { MENU, COUNTDOWN, PLAYING, ROUND_OVER, MATCH_OVER }
+
+const PlayerScene: PackedScene = preload("res://Player.tscn")
+const BotScene: PackedScene = preload("res://Bot.tscn")
+const WINS_NEEDED := 3
+const COUNTDOWN_TIME := 3.0
+const ROUND_OVER_TIME := 2.5
+
+const TEAM_SIZE := 5
+const TDM_KILLS := 40
+const TDM_TIME := 300.0
+const RESPAWN_TIME := 2.5
+const SPAWN_PROTECT := 1.5
+
+const BOMB_WINS := 4
+const BOMB_HALF := 3
+const BOMB_ROUND_TIME := 90.0
+const BOMB_TIMER := 30.0
+const PLANT_TIME := 3.0
+const DEFUSE_TIME := 5.0
+const SITE_RADIUS := 4.5
+const PICKUP_RADIUS := 1.6
+const DEFUSE_RADIUS := 2.2
+const BOMB_KILL_RADIUS := 14.0
+const BOMB_ROUND_OVER_TIME := 3.5
+
+const BLUE := Color(0.45, 0.80, 1.0)
+const RED := Color(1.0, 0.42, 0.40)
+const AMBER := Color(1.0, 0.75, 0.25)
+
+@onready var world: Node3D = $World
+@onready var hud: HudScript = $HUD
+@onready var menu: MenuScript = $Menu
+
+var mode := "Duel"
+var arena: Arena
+var player: PeakPlayer
+var bot: Bot                       # the duel rival (Duel mode only)
+var bots: Array[Bot] = []
+var actors: Array[Actor] = []
+var current_map: Dictionary = {}
+var opponent: Dictionary = {}      # duel rival, or a summary of the enemy squad
+var enemy_profiles: Array[Dictionary] = []
+
+var state: int = State.MENU
+var score_player := 0              # the player's team
+var score_bot := 0                 # the enemy team
+var last_map := "Arena"
+
+var _timer := 0.0
+var _fight_banner_t := 0.0
+var _match_done := false
+var _clock := 0.0                  # Team DM: time left in the match. Bomb: time left in the round.
+var _respawn: Dictionary = {}      # Actor -> seconds until respawn (Team DM)
+
+# --- Bomb mode state ---
+var _player_attacking := true
+var _round_num := 0
+var _bomb_state := "carried"       # carried / dropped / planted / done
+var _bomb_carrier: Actor
+var _bomb_pos := Vector3.ZERO
+var _bomb_site := ""
+var _bomb_timer := 0.0
+var _beep_t := 0.0
+var _plant_t := 0.0
+var _defuse_t := 0.0
+var _defuser: Actor
+var _attack_site := "A"
+var _assign_t := 0.0
+var _bomb_node: Node3D
+var _bomb_light: OmniLight3D
+var _spectate_cam: Camera3D
+var _pause_layer: CanvasLayer
+var _stats: Dictionary = {}        # Actor -> {kills, deaths}
+var _spotted: Dictionary = {}      # enemy Actor -> seconds left on the radar
+var _streak := 0
+var _streak_t := -10.0
+var _round_kills := 0
+var _board_open := false
+var _tab_held := false
+var _board_t := 0.0
+var _spectating: Actor
+
+# Per-match stats for the profile.
+var _fired := 0
+var _hit := 0
+var _headshots := 0
+var _kills := 0
+var _deaths := 0
+
+
+func _ready() -> void:
+	# The controller, HUD and menus keep running while paused; the 3D world freezes.
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	world.process_mode = Node.PROCESS_MODE_PAUSABLE
+	_build_pause_menu()
+	_build_environment()
+	menu.start_requested.connect(_on_start_requested)
+	menu.again_requested.connect(_on_again_requested)
+	menu.menu_requested.connect(_on_menu_requested)
+	hud.visible = false
+	state = State.MENU
+
+
+# --- World: sky, sun, haze --------------------------------------------------
+
+func _build_environment() -> void:
+	var sky_mat := ProceduralSkyMaterial.new()
+	sky_mat.sky_top_color = Color(0.28, 0.48, 0.78)
+	sky_mat.sky_horizon_color = Color(0.74, 0.82, 0.90)
+	sky_mat.ground_horizon_color = Color(0.60, 0.58, 0.54)
+	sky_mat.ground_bottom_color = Color(0.28, 0.27, 0.26)
+	var sky := Sky.new()
+	sky.sky_material = sky_mat
+
+	var environment := Environment.new()
+	environment.background_mode = Environment.BG_SKY
+	environment.sky = sky
+	environment.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	environment.ambient_light_energy = 0.9
+	environment.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	environment.tonemap_white = 2.0
+	environment.adjustment_enabled = true
+	environment.adjustment_contrast = 1.08
+	environment.adjustment_saturation = 1.10
+	environment.glow_enabled = true
+	environment.glow_intensity = 0.5
+	environment.glow_bloom = 0.1
+	environment.ssao_enabled = true
+	environment.ssao_radius = 1.6
+	environment.ssao_intensity = 2.0
+	environment.fog_enabled = true
+	environment.fog_light_color = Color(0.66, 0.73, 0.82)
+	environment.fog_density = 0.004
+	environment.fog_sun_scatter = 0.2
+
+	var env_node := WorldEnvironment.new()
+	env_node.environment = environment
+	world.add_child(env_node)
+
+	var sun := DirectionalLight3D.new()
+	sun.rotation_degrees = Vector3(-48.0, -35.0, 0.0)
+	sun.light_energy = 1.4
+	sun.light_color = Color(1.0, 0.93, 0.80)
+	sun.shadow_enabled = true
+	sun.directional_shadow_max_distance = 110.0
+	sun.shadow_bias = 0.05
+	sun.shadow_normal_bias = 1.5
+	world.add_child(sun)
+
+	var fill := DirectionalLight3D.new()
+	fill.rotation_degrees = Vector3(-24.0, 145.0, 0.0)
+	fill.light_energy = 0.3
+	fill.light_color = Color(0.70, 0.80, 1.0)
+	world.add_child(fill)
+
+
+# --- Menu signals -----------------------------------------------------------
+
+func _on_start_requested(map_name: String) -> void:
+	last_map = map_name
+	_start_match(map_name)
+
+
+func _on_again_requested() -> void:
+	_start_match(last_map)
+
+
+func _on_menu_requested() -> void:
+	_return_to_menu()
+
+
+## In a match: ESC = pause (game frozen, pause menu), ESC again = quit to the main
+## menu (pick any mode/map and start again). Click on the game = grab the mouse.
+func _input(event: InputEvent) -> void:
+	if state == State.MENU or state == State.MATCH_OVER:
+		return
+	if event is InputEventKey:
+		var k := event as InputEventKey
+		if k.keycode == KEY_TAB or k.physical_keycode == KEY_TAB:
+			_tab_held = k.pressed
+			get_viewport().set_input_as_handled()  # no GUI focus hopping on TAB
+			return
+	if event.is_action_pressed("ui_cancel"):
+		if get_tree().paused:
+			_return_to_menu()
+		else:
+			_pause()
+		get_viewport().set_input_as_handled()
+		return
+	if get_tree().paused:
+		return
+	if event is InputEventMouseButton and (event as InputEventMouseButton).pressed \
+			and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+		get_viewport().set_input_as_handled()
+
+
+func _pause() -> void:
+	if player != null and is_instance_valid(player):
+		player.cancel_aim()
+	get_tree().paused = true
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	hud.set_mouse_hint(false)
+	_pause_layer.visible = true
+
+
+func _resume() -> void:
+	get_tree().paused = false
+	_pause_layer.visible = false
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+## Pause screen: big title, RESUME and QUIT TO MENU buttons, ESC hint.
+func _build_pause_menu() -> void:
+	_pause_layer = CanvasLayer.new()
+	_pause_layer.layer = 5
+	_pause_layer.visible = false
+	add_child(_pause_layer)
+	var dim := ColorRect.new()
+	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
+	dim.color = Color(0.02, 0.04, 0.08, 0.62)
+	_pause_layer.add_child(dim)
+	# Full-screen centring container: the box stays centred at any window size.
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_pause_layer.add_child(center)
+	var box := VBoxContainer.new()
+	box.custom_minimum_size = Vector2(380, 0)
+	box.add_theme_constant_override("separation", 14)
+	center.add_child(box)
+	var title := Label.new()
+	title.text = "PAUSED"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 64)
+	title.add_theme_color_override("font_color", Color(0.4, 0.95, 1.0))
+	title.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
+	title.add_theme_constant_override("outline_size", 8)
+	box.add_child(title)
+	for spec: Array in [["RESUME", Color(0.3, 0.9, 1.0), _resume], ["QUIT TO MENU", Color(1.0, 0.45, 0.4), _return_to_menu]]:
+		var b := Button.new()
+		b.text = spec[0]
+		b.custom_minimum_size = Vector2(380, 62)
+		b.focus_mode = Control.FOCUS_NONE
+		b.add_theme_font_size_override("font_size", 26)
+		var col: Color = spec[1]
+		for st_name: String in ["normal", "hover", "pressed"]:
+			var st := StyleBoxFlat.new()
+			st.bg_color = col.darkened(0.78 if st_name == "normal" else 0.5)
+			st.border_color = col
+			st.set_border_width_all(2)
+			st.set_corner_radius_all(8)
+			b.add_theme_stylebox_override(st_name, st)
+		b.pressed.connect(spec[2])
+		box.add_child(b)
+	var hint := Label.new()
+	hint.text = "ESC AGAIN = QUIT TO MENU\n(then pick any mode and map)"
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint.add_theme_font_size_override("font_size", 17)
+	hint.add_theme_color_override("font_color", Color(0.75, 0.8, 0.9))
+	box.add_child(hint)
+
+	# --- Settings (saved to the profile, applied instantly) ---
+	var sep := HSeparator.new()
+	box.add_child(sep)
+	_setting_slider(box, "MOUSE SENSITIVITY", 0.2, 3.0, 0.05, Meta.sensitivity, "%.2fx",
+		func(v: float) -> void: Meta.sensitivity = v)
+	_setting_slider(box, "FIELD OF VIEW", 65.0, 100.0, 1.0, Meta.fov, "%d°",
+		func(v: float) -> void:
+			Meta.fov = v
+			if player != null and is_instance_valid(player) and player.camera != null and player.zoom_level == 0:
+				player.camera.fov = v)
+	_setting_slider(box, "VOLUME", 0.0, 1.0, 0.05, Meta.volume, "%d%%",
+		func(v: float) -> void: Meta.volume = v, 100.0)
+	var xh := Button.new()
+	xh.focus_mode = Control.FOCUS_NONE
+	xh.custom_minimum_size = Vector2(380, 40)
+	xh.add_theme_font_size_override("font_size", 17)
+	var refresh_xh := func() -> void:
+		xh.text = "CROSSHAIR:  %s" % Meta.CROSSHAIR_NAMES[Meta.crosshair]
+		xh.add_theme_color_override("font_color", Meta.crosshair_color())
+		xh.add_theme_color_override("font_hover_color", Meta.crosshair_color())
+	refresh_xh.call()
+	xh.pressed.connect(func() -> void:
+		Meta.crosshair = (Meta.crosshair + 1) % Meta.CROSSHAIR_COLORS.size()
+		Meta.save_profile()
+		refresh_xh.call())
+	box.add_child(xh)
+
+
+## One labelled slider row. `shown_mult` scales the number in the label (e.g. 0..1 -> 0..100 %).
+func _setting_slider(parent: Control, title: String, lo: float, hi: float, step: float, value: float,
+		fmt: String, setter: Callable, shown_mult: float = 1.0) -> void:
+	var row := VBoxContainer.new()
+	row.add_theme_constant_override("separation", 2)
+	parent.add_child(row)
+	var l := Label.new()
+	l.add_theme_font_size_override("font_size", 15)
+	l.add_theme_color_override("font_color", Color(0.75, 0.82, 0.92))
+	row.add_child(l)
+	var s := HSlider.new()
+	s.min_value = lo
+	s.max_value = hi
+	s.step = step
+	s.value = value
+	s.focus_mode = Control.FOCUS_NONE
+	s.custom_minimum_size = Vector2(380, 22)
+	row.add_child(s)
+	var upd := func(v: float) -> void:
+		var txt := (fmt % int(round(v * shown_mult))) if fmt.contains("%d") else (fmt % (v * shown_mult))
+		l.text = "%s   %s" % [title, txt]
+	upd.call(value)
+	s.value_changed.connect(func(v: float) -> void:
+		setter.call(v)
+		Meta.apply_settings()
+		Meta.save_profile()
+		upd.call(v))
+
+
+func _notification(what: int) -> void:
+	# Alt-tab / clicking another window: let the cursor go, a click brings it back.
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and state != State.MENU and state != State.MATCH_OVER:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+
+func _return_to_menu() -> void:
+	get_tree().paused = false
+	if _pause_layer != null:
+		_pause_layer.visible = false
+	_clear_match()
+	state = State.MENU
+	hud.visible = false
+	menu.show_main()
+
+
+# --- Setup ------------------------------------------------------------------
+
+func _clear_match() -> void:
+	Actor.Fx.clear()
+	for node: Node in [arena, player, _spectate_cam]:
+		if node != null and is_instance_valid(node):
+			node.queue_free()
+	for b: Bot in bots:
+		if is_instance_valid(b):
+			b.queue_free()
+	arena = null
+	player = null
+	bot = null
+	_spectate_cam = null
+	_spectating = null
+	_bomb_node = null
+	_bomb_light = null
+	_bomb_carrier = null
+	_defuser = null
+	bots.clear()
+	actors.clear()
+	enemy_profiles.clear()
+	_respawn.clear()
+	_stats.clear()
+	_spotted.clear()
+	_streak = 0
+	_board_open = false
+
+
+func _start_match(map_name: String) -> void:
+	_clear_match()
+	mode = Meta.mode if Meta.MODES.has(Meta.mode) else "Duel"
+	score_player = 0
+	score_bot = 0
+	_fired = 0
+	_hit = 0
+	_headshots = 0
+	_kills = 0
+	_deaths = 0
+	_match_done = false
+	_round_num = 0
+	_player_attacking = true
+
+	Actor.Fx.splat_texture()  # build the blood texture now, not on the first hit
+	current_map = MapData.get_map(map_name)
+	arena = Arena.new()
+	world.add_child(arena)
+	arena.build(current_map)
+	hud.set_radar_map(current_map)
+
+	player = PlayerScene.instantiate() as PeakPlayer
+	player.team = 0
+	world.add_child(player)
+	actors.append(player)
+	player.health_changed.connect(hud.set_hp)
+	player.weapon_changed.connect(hud.set_weapon)
+	player.zoom_changed.connect(hud.set_zoom)
+	player.shot.connect(_on_player_shot)
+
+	var names: Array = Meta.OPP_NAMES.duplicate()
+	names.shuffle()
+	if mode == "Duel":
+		opponent = Meta.make_opponent(Meta.difficulty)
+		bot = _spawn_bot(1, opponent, false)
+		bot.setup(player)
+		hud.set_enemy_info(opponent)
+		bot.health_changed.connect(hud.set_enemy_hp)
+	else:
+		for i in TEAM_SIZE - 1:
+			var ally := Meta.make_opponent(Meta.difficulty)
+			ally["name"] = str(names.pop_back())
+			_spawn_bot(0, ally, true)
+		var total := 0
+		for i in TEAM_SIZE:
+			var enemy := Meta.make_opponent(Meta.difficulty)
+			enemy["name"] = str(names.pop_back())
+			enemy_profiles.append(enemy)
+			_spawn_bot(1, enemy, true)
+			total += int(enemy["rating"])
+		var avg := int(round(float(total) / float(TEAM_SIZE)))
+		var ri := Meta.rank_index_for(avg)
+		opponent = {
+			"name": "%s's squad" % str(enemy_profiles[0]["name"]),
+			"rating": avg,
+			"rank_index": ri,
+			"rank": str(Meta.RANKS[ri]["name"]),
+			"color": Meta.RANKS[ri]["color"],
+			"level": int(enemy_profiles[0]["level"]),
+		}
+
+	for a: Actor in actors:
+		a.died.connect(_on_actor_died.bind(a))
+
+	_spectate_cam = Camera3D.new()
+	_spectate_cam.fov = 78.0
+	world.add_child(_spectate_cam)
+
+	if mode == "Bomb":
+		_build_bomb_props()
+	if mode == "Team DM":
+		_clock = TDM_TIME
+
+	hud.set_mode(mode)
+	menu.hide()
+	hud.visible = true
+	_begin_round()
+
+
+func _spawn_bot(team_id: int, profile: Dictionary, team_colors: bool) -> Bot:
+	var b := BotScene.instantiate() as Bot
+	b.opponent = profile
+	b.team = team_id
+	b.team_colors = team_colors
+	world.add_child(b)
+	b.apply_difficulty(Meta.difficulty)
+	bots.append(b)
+	actors.append(b)
+	return b
+
+
+## Team 0 starts at spawn_a unless it is defending in Bomb mode.
+func _team_on_side_a(team_id: int) -> bool:
+	var player_side_a := _player_attacking if mode == "Bomb" else true
+	return player_side_a if team_id == 0 else not player_side_a
+
+
+func _spawn_point(team_id: int, index: int) -> Vector3:
+	var a: Vector3 = current_map.get("spawn_a", Vector3(-25.0, 0.1, 0.0))
+	var b: Vector3 = current_map.get("spawn_b", Vector3(25.0, 0.1, 0.0))
+	var base := a if _team_on_side_a(team_id) else b
+	# Two staggered rows so 5 players never stand in each other.
+	var offsets := [Vector2(0.0, 0.0), Vector2(0.0, 3.0), Vector2(0.0, -3.0), Vector2(1.8, 1.5), Vector2(1.8, -1.5)]
+	var o: Vector2 = offsets[index % offsets.size()]
+	var inward := 1.0 if base.x < 0.0 else -1.0
+	var p := base + Vector3(o.x * inward, 0.0, o.y)
+	p.y = 0.1
+	return p
+
+
+func _yaw_towards(from: Vector3, to: Vector3) -> float:
+	var d := to - from
+	return atan2(-d.x, -d.z)
+
+
+func _begin_round() -> void:
+	var counts := [0, 0]
+	var a: Vector3 = current_map.get("spawn_a", Vector3(-25.0, 0.1, 0.0))
+	var b: Vector3 = current_map.get("spawn_b", Vector3(25.0, 0.1, 0.0))
+	for act: Actor in actors:
+		var p := _spawn_point(act.team, counts[act.team])
+		counts[act.team] += 1
+		var enemy_side := b if _team_on_side_a(act.team) else a
+		act.reset_actor(p, _yaw_towards(p, enemy_side))
+	for bb: Bot in bots:
+		bb.goal = Vector3.INF
+		bb.goal_action = ""
+		bb.goal_look = Vector3.INF
+		bb.set_bomb_carrier(false)
+	_respawn.clear()
+	_round_kills = 0
+	hud.show_scoreboard(false)
+	hud.set_hp(player.hp, Actor.MAX_HP)
+	if bot != null:
+		hud.set_enemy_hp(bot.hp, Actor.MAX_HP)
+	hud.set_zoom(0)
+	hud.set_progress("", -1.0)
+	hud.set_objective("")
+	_stop_spectating()
+	if mode == "Bomb":
+		_setup_bomb_round()
+	_update_score_hud()
+	_timer = COUNTDOWN_TIME
+	state = State.COUNTDOWN
+	hud.show_center(str(ceili(_timer)))
+
+
+# --- Main loop --------------------------------------------------------------
+
+func _process(delta: float) -> void:
+	if get_tree().paused:
+		return  # round timers, bomb timer and respawns stop while paused
+	if player != null and is_instance_valid(player) and player.camera != null:
+		hud.set_spread(player.current_spread(), player.camera.fov)
+
+	if _fight_banner_t > 0.0:
+		_fight_banner_t -= delta
+		if _fight_banner_t <= 0.0 and state == State.PLAYING:
+			hud.show_center("")
+
+	match state:
+		State.COUNTDOWN:
+			_timer -= delta
+			if _timer <= 0.0:
+				for act: Actor in actors:
+					act.set_frozen(false)
+				state = State.PLAYING
+				hud.show_center("FIGHT!")
+				_fight_banner_t = 0.7
+			else:
+				hud.show_center(str(ceili(_timer)))
+		State.PLAYING:
+			if mode == "Team DM":
+				_tick_tdm(delta)
+			elif mode == "Bomb":
+				_tick_bomb(delta)
+		State.ROUND_OVER:
+			if mode == "Bomb" and _bomb_state == "planted":
+				_tick_bomb_visuals(delta)
+			_timer -= delta
+			if _timer <= 0.0:
+				if _match_done or _match_finished():
+					_end_match()
+				else:
+					_begin_round()
+
+	if state != State.MENU and state != State.MATCH_OVER:
+		_update_spectator(delta)
+		_update_score_hud()
+		_update_radar(delta)
+		_update_scoreboard()
+		hud.set_mouse_hint(Input.mouse_mode != Input.MOUSE_MODE_CAPTURED)
+	elif Input.mouse_mode != Input.MOUSE_MODE_VISIBLE:
+		# Menus always need a visible cursor.
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+
+func _match_finished() -> bool:
+	match mode:
+		"Bomb":
+			return score_player >= BOMB_WINS or score_bot >= BOMB_WINS
+		"Team DM":
+			return _match_done
+		_:
+			return score_player >= WINS_NEEDED or score_bot >= WINS_NEEDED
+
+
+func _alive(team_id: int) -> int:
+	var n := 0
+	for a: Actor in actors:
+		if a.team == team_id and a.alive:
+			n += 1
+	return n
+
+
+func _team_count(team_id: int) -> int:
+	var n := 0
+	for a: Actor in actors:
+		if a.team == team_id:
+			n += 1
+	return n
+
+
+func _fmt_time(t: float) -> String:
+	var s := maxi(ceili(t), 0)
+	return "%d:%02d" % [floori(s / 60.0), s % 60]
+
+
+func _update_score_hud() -> void:
+	if player == null:
+		return
+	match mode:
+		"Duel":
+			hud.set_score(score_player, score_bot)
+			hud.set_sub_text("")
+		"Team DM":
+			hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
+			hud.set_sub_text("FIRST TO %d   ·   %s" % [TDM_KILLS, _fmt_time(_clock)])
+			hud.set_alive(_alive(0), _team_count(0), _alive(1), _team_count(1))
+		"Bomb":
+			hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
+			var side := "ATTACK" if _player_attacking else "DEFEND"
+			if _bomb_state == "planted":
+				hud.set_sub_text("%s   ·   BOMB PLANTED ON %s   ·   %s" % [side, _bomb_site, _fmt_time(_bomb_timer)], RED)
+			else:
+				hud.set_sub_text("%s   ·   ROUND %d   ·   %s" % [side, _round_num + 1, _fmt_time(_clock)])
+			hud.set_alive(_alive(0), _team_count(0), _alive(1), _team_count(1))
+
+
+func _on_player_shot(hit: bool, headshot: bool, killed: bool) -> void:
+	_fired += 1
+	if hit:
+		_hit += 1
+		if headshot:
+			_headshots += 1
+		hud.show_hitmarker(headshot, killed)
+
+
+## Per-actor K/D for the scoreboard.
+func _stat(a: Actor) -> Dictionary:
+	if not _stats.has(a):
+		_stats[a] = {"kills": 0, "deaths": 0}
+	return _stats[a]
+
+
+## Multi-kills within 4 s, headshot callouts and the Bomb-mode ACE (whole enemy team in one round).
+func _on_player_kill(victim: Actor) -> void:
+	var now := Time.get_ticks_msec() / 1000.0
+	_streak = _streak + 1 if now - _streak_t < 4.0 else 1
+	_streak_t = now
+	_round_kills += 1
+	if mode == "Bomb" and _round_kills >= _team_count(1):
+		hud.announce("ACE!", Color(1.0, 0.35, 0.9))
+		Sounds.play("win")
+		return
+	var names := {2: "DOUBLE KILL", 3: "TRIPLE KILL", 4: "QUAD KILL", 5: "RAMPAGE!"}
+	if _streak >= 2:
+		hud.announce(str(names.get(mini(_streak, 5), "RAMPAGE!")), Color(1.0, 0.75, 0.2))
+		Sounds.play("beep_high", 0.0, -2.0)
+	elif victim.last_hit_head:
+		hud.announce("HEADSHOT", Color(1.0, 0.9, 0.4))
+
+
+func _update_scoreboard() -> void:
+	var held := (_tab_held or Input.is_physical_key_pressed(KEY_TAB)) and state != State.MENU and state != State.MATCH_OVER
+	if not held:
+		if _board_open:
+			hud.show_scoreboard(false)
+			_board_open = false
+		return
+	_board_t -= get_process_delta_time()
+	if _board_open and _board_t > 0.0:
+		return
+	_board_open = true
+	_board_t = 0.25
+	var rows: Array = []
+	for a: Actor in actors:
+		var s := _stat(a)
+		var extra := ""
+		if mode == "Bomb" and a == _bomb_carrier:
+			extra = "   [BOMB]"
+		rows.append({"name": _actor_name(a), "kills": s["kills"], "deaths": s["deaths"], "team": a.team,
+			"alive": a.alive, "me": a == player, "extra": extra})
+	rows.sort_custom(func(x: Dictionary, y: Dictionary) -> bool:
+		if int(x["team"]) != int(y["team"]):
+			return int(x["team"]) < int(y["team"])
+		return int(x["kills"]) > int(y["kills"]))
+	var title := "%s   ·   %s   ·   BLUE %d - %d RED" % [mode.to_upper(), last_map.to_upper(), score_player, score_bot]
+	if mode == "Duel":
+		title = "DUEL   ·   %s   ·   YOU %d - %d %s" % [last_map.to_upper(), score_player, score_bot, str(opponent.get("name", "BOT")).to_upper()]
+	hud.show_scoreboard(true, title, rows)
+
+
+## Radar: team-mates always, enemies only while spotted (seen by your team or heard firing).
+func _update_radar(delta: float) -> void:
+	if player == null or not is_instance_valid(player):
+		return
+	for e: Actor in _spotted.keys().duplicate():
+		_spotted[e] = float(_spotted[e]) - delta
+		if float(_spotted[e]) <= 0.0:
+			_spotted.erase(e)
+	for b: Bot in bots:
+		if b.team == 0 and b.alive and b._target_vis and b.target != null:
+			_spotted[b.target] = 1.5
+	for a: Actor in actors:
+		if a.team == 1 and a.alive and (a.is_loud() or _player_sees(a)):
+			_spotted[a] = 1.5
+	var pts: Array = []
+	if mode == "Bomb":
+		pts.append([_site_pos("A"), Color(1.0, 0.65, 0.25), "site_A"])
+		pts.append([_site_pos("B"), Color(1.0, 0.65, 0.25), "site_B"])
+		if _bomb_state == "dropped" or _bomb_state == "planted":
+			pts.append([_bomb_pos, Color(1.0, 0.25, 0.15), "bomb"])
+	for a: Actor in actors:
+		if a == player:
+			continue
+		if a.team == 0:
+			pts.append([a.global_position, Color(0.4, 0.8, 1.0) if a.alive else Color(0.4, 0.6, 0.8, 0.6), "ally" if a.alive else "dead"])
+		elif a.alive and _spotted.has(a):
+			pts.append([a.global_position, Color(1.0, 0.3, 0.28), "enemy"])
+	hud.set_radar(player.global_position, player.rotation.y, pts)
+
+
+func _player_sees(e: Actor) -> bool:
+	if not player.alive or player.camera == null:
+		return false
+	var to := e.global_position + Vector3.UP * 1.2 - player.camera.global_position
+	if to.length() > 70.0 or (-player.camera.global_transform.basis.z).dot(to.normalized()) < 0.55:
+		return false
+	var q := PhysicsRayQueryParameters3D.create(player.camera.global_position, e.global_position + Vector3.UP * 1.2)
+	q.collision_mask = 1
+	return world.get_world_3d().direct_space_state.intersect_ray(q).is_empty()
+
+
+func _actor_name(a: Actor) -> String:
+	if a == null:
+		return "BOMB"
+	return "You" if a == player else a.display_name
+
+
+func _on_actor_died(who: Actor) -> void:
+	if state != State.PLAYING:
+		return
+	var killer := who.last_attacker
+	if mode != "Duel":
+		var good := who.team == 1
+		hud.add_kill(_actor_name(killer), _actor_name(who), who.last_weapon if killer != null else "", who.last_hit_head, good, who == player or killer == player)
+	if who == player:
+		_deaths += 1
+	if killer == player and who != player:
+		_kills += 1
+		_on_player_kill(who)
+	_stat(who)["deaths"] += 1
+	if killer != null and killer != who and killer.team != who.team:
+		_stat(killer)["kills"] += 1
+
+	match mode:
+		"Duel":
+			state = State.ROUND_OVER
+			_timer = ROUND_OVER_TIME
+			if who == bot:
+				score_player += 1
+				hud.show_center("ROUND WON")
+			else:
+				score_bot += 1
+				hud.show_center("ROUND LOST")
+			for act: Actor in actors:
+				act.set_frozen(true)
+		"Team DM":
+			if killer != null and killer.team != who.team:
+				if killer.team == 0:
+					score_player += 1
+				else:
+					score_bot += 1
+			_respawn[who] = RESPAWN_TIME
+			if score_player >= TDM_KILLS or score_bot >= TDM_KILLS:
+				_finish_tdm()
+		"Bomb":
+			if who == _bomb_carrier and _bomb_state == "carried":
+				_drop_bomb(who.global_position)
+			if who == _defuser:
+				_defuser = null
+				_defuse_t = 0.0
+			_check_elimination()
+	_update_score_hud()
+
+
+# --- Team Deathmatch ----------------------------------------------------------
+
+func _tick_tdm(delta: float) -> void:
+	_clock -= delta
+	for a: Actor in _respawn.keys().duplicate():
+		var t: float = float(_respawn[a]) - delta
+		if t <= 0.0:
+			_respawn.erase(a)
+			_respawn_actor(a)
+		else:
+			_respawn[a] = t
+	if not player.alive and _respawn.has(player):
+		hud.show_center("RESPAWN IN %d" % ceili(float(_respawn[player])))
+	if _clock <= 0.0:
+		_finish_tdm()
+
+
+func _finish_tdm() -> void:
+	_match_done = true
+	state = State.ROUND_OVER
+	_timer = ROUND_OVER_TIME + 0.5
+	hud.show_center("VICTORY" if score_player > score_bot else ("DRAW" if score_player == score_bot else "DEFEAT"))
+	for act: Actor in actors:
+		act.set_frozen(true)
+
+
+func _respawn_actor(a: Actor) -> void:
+	var p := _safe_spawn(a.team)
+	var b: Vector3 = current_map.get("spawn_b", Vector3(25.0, 0.1, 0.0))
+	var look := Vector3.ZERO if p.distance_to(Vector3.ZERO) > 6.0 else b
+	a.reset_actor(p, _yaw_towards(p, look))
+	a.set_frozen(false)
+	a.spawn_protect = SPAWN_PROTECT
+	if a == player:
+		hud.set_hp(player.hp, Actor.MAX_HP)
+		hud.show_center("")
+
+
+## A navmesh point on the ground, far from enemies and out of their sight.
+func _safe_spawn(team_id: int) -> Vector3:
+	var map_rid := world.get_world_3d().navigation_map
+	var space := world.get_world_3d().direct_space_state
+	var best := _spawn_point(team_id, randi() % TEAM_SIZE)
+	var best_score := -INF
+	for i in 24:
+		var p := NavigationServer3D.map_get_random_point(map_rid, 1, false)
+		var lim := float(current_map.get("bounds", 42.0)) - 2.0
+		if p.y > 0.8 or absf(p.x) > lim or absf(p.z) > lim:
+			continue
+		var nearest := INF
+		var seen := false
+		for e: Actor in actors:
+			if e.team == team_id or not e.alive:
+				continue
+			nearest = minf(nearest, e.global_position.distance_to(p))
+			var q := PhysicsRayQueryParameters3D.create(e.global_position + Vector3.UP * 1.5, p + Vector3.UP * 1.2)
+			q.collision_mask = 1
+			if space.intersect_ray(q).is_empty():
+				seen = true
+		var score := minf(nearest, 30.0) - (40.0 if seen else 0.0)
+		if score > best_score:
+			best_score = score
+			best = Vector3(p.x, 0.1, p.z)
+	return best
+
+
+# --- Bomb mode ----------------------------------------------------------------
+
+func _attack_team() -> int:
+	return 0 if _player_attacking else 1
+
+
+func _site_pos(site: String) -> Vector3:
+	return current_map.get("site_a" if site == "A" else "site_b", Vector3.ZERO)
+
+
+## "A" / "B" if the position is on a bomb site, else "".
+func _site_at(pos: Vector3) -> String:
+	for s: String in ["A", "B"]:
+		var c := _site_pos(s)
+		if Vector2(pos.x - c.x, pos.z - c.z).length() < SITE_RADIUS and absf(pos.y - c.y) < 1.5:
+			return s
+	return ""
+
+
+func _build_bomb_props() -> void:
+	for s: String in ["A", "B"]:
+		var c := _site_pos(s)
+		var ring := MeshInstance3D.new()
+		var cyl := CylinderMesh.new()
+		cyl.top_radius = SITE_RADIUS
+		cyl.bottom_radius = SITE_RADIUS
+		cyl.height = 0.04
+		ring.mesh = cyl
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.albedo_color = Color(1.0, 0.55, 0.15, 0.22)
+		ring.material_override = mat
+		ring.position = c + Vector3.UP * 0.03
+		arena.add_child(ring)
+		var edge := MeshInstance3D.new()
+		var torus := TorusMesh.new()
+		torus.inner_radius = SITE_RADIUS - 0.08
+		torus.outer_radius = SITE_RADIUS
+		edge.mesh = torus
+		var emat := StandardMaterial3D.new()
+		emat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		emat.albedo_color = Color(1.0, 0.6, 0.2)
+		edge.material_override = emat
+		edge.scale = Vector3(1.0, 0.2, 1.0)
+		edge.position = c + Vector3.UP * 0.04
+		arena.add_child(edge)
+		var tag := Label3D.new()
+		tag.text = s
+		tag.font_size = 200
+		tag.pixel_size = 0.008
+		tag.outline_size = 24
+		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		tag.no_depth_test = true
+		tag.modulate = Color(1.0, 0.65, 0.25, 0.75)
+		tag.position = c + Vector3.UP * 3.4
+		arena.add_child(tag)
+
+	_bomb_node = Node3D.new()
+	_bomb_node.visible = false
+	arena.add_child(_bomb_node)
+	var body := MeshInstance3D.new()
+	var box := BoxMesh.new()
+	box.size = Vector3(0.42, 0.18, 0.30)
+	body.mesh = box
+	var bmat := StandardMaterial3D.new()
+	bmat.albedo_color = Color(0.20, 0.18, 0.16)
+	body.material_override = bmat
+	body.position = Vector3.UP * 0.09
+	_bomb_node.add_child(body)
+	var strip := MeshInstance3D.new()
+	var sbox := BoxMesh.new()
+	sbox.size = Vector3(0.30, 0.03, 0.12)
+	strip.mesh = sbox
+	var smat := StandardMaterial3D.new()
+	smat.albedo_color = Color(1.0, 0.15, 0.1)
+	smat.emission_enabled = true
+	smat.emission = Color(1.0, 0.1, 0.05)
+	smat.emission_energy_multiplier = 3.0
+	strip.material_override = smat
+	strip.position = Vector3.UP * 0.2
+	_bomb_node.add_child(strip)
+	_bomb_light = OmniLight3D.new()
+	_bomb_light.light_color = Color(1.0, 0.15, 0.1)
+	_bomb_light.omni_range = 4.0
+	_bomb_light.light_energy = 0.0
+	_bomb_light.position = Vector3.UP * 0.4
+	_bomb_node.add_child(_bomb_light)
+
+
+func _setup_bomb_round() -> void:
+	_bomb_state = "carried"
+	_bomb_site = ""
+	_plant_t = 0.0
+	_defuse_t = 0.0
+	_defuser = null
+	_clock = BOMB_ROUND_TIME
+	_bomb_timer = BOMB_TIMER
+	_attack_site = "A" if randf() < 0.5 else "B"
+	_assign_t = 0.0
+	if _bomb_node != null:
+		_bomb_node.visible = false
+	if _player_attacking:
+		_set_carrier(player)
+	else:
+		var attackers: Array[Bot] = []
+		for b: Bot in bots:
+			if b.team == _attack_team():
+				attackers.append(b)
+		_set_carrier(attackers[randi() % attackers.size()])
+
+
+func _set_carrier(a: Actor) -> void:
+	_bomb_carrier = a
+	for b: Bot in bots:
+		b.set_bomb_carrier(b == a)
+	if a != null:
+		_bomb_state = "carried"
+		if _bomb_node != null:
+			_bomb_node.visible = false
+
+
+func _drop_bomb(pos: Vector3) -> void:
+	_bomb_carrier = null
+	_bomb_state = "dropped"
+	_bomb_pos = Vector3(pos.x, pos.y, pos.z)
+	for b: Bot in bots:
+		b.set_bomb_carrier(false)
+	if _bomb_node != null:
+		_bomb_node.global_position = _bomb_pos
+		_bomb_node.visible = true
+	if _bomb_light != null:
+		_bomb_light.light_energy = 0.6
+
+
+func _tick_bomb(delta: float) -> void:
+	_assign_t -= delta
+	if _assign_t <= 0.0:
+		_assign_t = 0.4
+		_assign_bomb_goals()
+
+	var hint := ""
+	match _bomb_state:
+		"carried":
+			_clock -= delta
+			var c := _bomb_carrier
+			if c != null and c.alive:
+				var site := _site_at(c.global_position)
+				if site != "" and c.wants_use() and c.is_on_floor():
+					c.busy = true
+					_plant_t += delta
+					if c == player:
+						hud.set_progress("PLANTING THE BOMB", _plant_t / PLANT_TIME)
+					if _plant_t >= PLANT_TIME:
+						_plant(c, site)
+				else:
+					c.busy = false
+					_plant_t = 0.0
+					if c == player:
+						hud.set_progress("", -1.0)
+				if c == player and _bomb_state == "carried":
+					hint = "HOLD [E] TO PLANT ON %s" % site if site != "" else "YOU HAVE THE BOMB  ·  PLANT IT ON A OR B"
+			if _clock <= 0.0 and _bomb_state != "planted":
+				_round_end(1 - _attack_team(), "TIME RAN OUT")
+		"dropped":
+			_clock -= delta
+			for a: Actor in actors:
+				if a.alive and a.team == _attack_team() and a.global_position.distance_to(_bomb_pos) < PICKUP_RADIUS:
+					_set_carrier(a)
+					if a == player:
+						Sounds.play("beep_high")
+					break
+			if _player_attacking and _bomb_state == "dropped":
+				hint = "THE BOMB WAS DROPPED  ·  PICK IT UP"
+			if _clock <= 0.0:
+				_round_end(1 - _attack_team(), "TIME RAN OUT")
+		"planted":
+			_tick_bomb_visuals(delta)
+			_bomb_timer -= delta
+			_tick_defuse(delta)
+			if not _player_attacking and player.alive and _bomb_state == "planted":
+				var near := player.global_position.distance_to(_bomb_pos) < DEFUSE_RADIUS
+				if _defuser != player:
+					hint = "HOLD [E] TO DEFUSE" if near else "THE BOMB IS PLANTED ON %s  ·  DEFUSE IT" % _bomb_site
+			if _bomb_state == "planted" and _bomb_timer <= 0.0:
+				_explode()
+	if _defuser != player and not (_bomb_carrier == player and _plant_t > 0.0):
+		hud.set_progress("", -1.0)
+	hud.set_objective(hint)
+
+
+func _tick_defuse(delta: float) -> void:
+	if _defuser != null and (not _defuser.alive or not _defuser.wants_use()
+			or _defuser.global_position.distance_to(_bomb_pos) > DEFUSE_RADIUS):
+		_defuser.busy = false
+		_defuser = null
+		_defuse_t = 0.0
+	if _defuser == null:
+		for a: Actor in actors:
+			if a.alive and a.team != _attack_team() and a.wants_use() and a.is_on_floor() \
+					and a.global_position.distance_to(_bomb_pos) < DEFUSE_RADIUS:
+				_defuser = a
+				_defuse_t = 0.0
+				break
+	if _defuser != null:
+		_defuser.busy = true
+		_defuse_t += delta
+		if _defuser == player:
+			hud.set_progress("DEFUSING", _defuse_t / DEFUSE_TIME)
+		if _defuse_t >= DEFUSE_TIME:
+			_defuser.busy = false
+			_bomb_state = "done"
+			if _bomb_light != null:
+				_bomb_light.light_energy = 0.0
+			Sounds.play("defuse")
+			_round_end(1 - _attack_team(), "BOMB DEFUSED BY %s" % _actor_name(_defuser).to_upper())
+
+
+func _tick_bomb_visuals(delta: float) -> void:
+	_beep_t -= delta
+	if _beep_t <= 0.0:
+		var frac := clampf(_bomb_timer / BOMB_TIMER, 0.0, 1.0)
+		_beep_t = lerpf(0.12, 1.0, frac)
+		Sounds.play_at("bomb_beep", _bomb_pos, 0.0, 2.0)
+		if _bomb_light != null:
+			_bomb_light.light_energy = 3.0
+	if _bomb_light != null:
+		_bomb_light.light_energy = maxf(_bomb_light.light_energy - delta * 14.0, 0.2)
+
+
+func _plant(c: Actor, site: String) -> void:
+	c.busy = false
+	_plant_t = 0.0
+	_bomb_carrier = null
+	_bomb_state = "planted"
+	_bomb_site = site
+	_bomb_timer = BOMB_TIMER
+	_bomb_pos = Vector3(c.global_position.x, c.global_position.y, c.global_position.z) - c.global_transform.basis.z * 0.6
+	for b: Bot in bots:
+		b.set_bomb_carrier(false)
+	if _bomb_node != null:
+		_bomb_node.global_position = _bomb_pos
+		_bomb_node.visible = true
+	Sounds.play("plant")
+	hud.set_progress("", -1.0)
+	hud.add_kill(_actor_name(c), "SITE " + site, "PLANTED", false, c.team == 0, c == player)
+	hud.show_center("BOMB PLANTED")
+	_fight_banner_t = 1.2
+	_assign_t = 0.0
+	_check_elimination()
+
+
+func _explode() -> void:
+	_bomb_state = "done"
+	Sounds.play("explosion", 0.0, 2.0)
+	if _bomb_node != null:
+		_bomb_node.visible = false
+	var flash := OmniLight3D.new()
+	flash.light_color = Color(1.0, 0.6, 0.3)
+	flash.light_energy = 16.0
+	flash.omni_range = 22.0
+	arena.add_child(flash)
+	flash.global_position = _bomb_pos + Vector3.UP * 1.5
+	var ball := MeshInstance3D.new()
+	var sphere := SphereMesh.new()
+	sphere.radius = 1.0
+	sphere.height = 2.0
+	ball.mesh = sphere
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(1.0, 0.55, 0.2, 0.85)
+	ball.material_override = mat
+	arena.add_child(ball)
+	ball.global_position = _bomb_pos + Vector3.UP
+	var tw := ball.create_tween().set_parallel(true)
+	tw.tween_property(ball, "scale", Vector3.ONE * BOMB_KILL_RADIUS * 0.7, 0.6).set_ease(Tween.EASE_OUT)
+	tw.tween_property(mat, "albedo_color:a", 0.0, 0.9)
+	tw.tween_property(flash, "light_energy", 0.0, 1.2)
+	tw.chain().tween_callback(ball.queue_free)
+	tw.chain().tween_callback(flash.queue_free)
+	_round_end(_attack_team(), "THE BOMB EXPLODED")
+	for a: Actor in actors:
+		var d := a.global_position.distance_to(_bomb_pos)
+		if a.alive and d < BOMB_KILL_RADIUS:
+			a.take_damage(int(round(lerpf(200.0, 40.0, d / BOMB_KILL_RADIUS))), false, _bomb_pos, null)
+
+
+func _check_elimination() -> void:
+	if state != State.PLAYING:
+		return
+	var atk := _attack_team()
+	var def := 1 - atk
+	if _alive(def) == 0:
+		_round_end(atk, "DEFENDERS ELIMINATED")
+	elif _alive(atk) == 0 and _bomb_state != "planted":
+		_round_end(def, "ATTACKERS ELIMINATED")
+
+
+func _round_end(winner: int, reason: String) -> void:
+	if state != State.PLAYING:
+		return
+	state = State.ROUND_OVER
+	_timer = BOMB_ROUND_OVER_TIME
+	if winner == 0:
+		score_player += 1
+	else:
+		score_bot += 1
+	_round_num += 1
+	var won := winner == 0
+	hud.show_center("ROUND WON" if won else "ROUND LOST")
+	hud.set_objective(reason)
+	hud.set_progress("", -1.0)
+	Sounds.play("win" if won else "loss")
+	for act: Actor in actors:
+		act.busy = false
+		act.set_frozen(true)
+	if _round_num == BOMB_HALF and not _match_finished():
+		_player_attacking = not _player_attacking
+		hud.set_objective(reason + "   ·   SWITCHING SIDES")
+	_update_score_hud()
+
+
+## Gives every bot its job for the current bomb situation.
+func _assign_bomb_goals() -> void:
+	var atk := _attack_team()
+	var site_c := _site_pos(_attack_site)
+	var a: Vector3 = current_map.get("spawn_a", Vector3(-25.0, 0.1, 0.0))
+	var mid := Vector3(0.0, 0.0, 0.0)
+	var attackers: Array[Bot] = []
+	var defenders: Array[Bot] = []
+	for b: Bot in bots:
+		if not b.alive:
+			continue
+		if b.team == atk:
+			attackers.append(b)
+		else:
+			defenders.append(b)
+
+	# Attackers.
+	var fetcher: Bot = null
+	if _bomb_state == "dropped":
+		var best := INF
+		for b: Bot in attackers:
+			var d := b.global_position.distance_to(_bomb_pos)
+			if d < best:
+				best = d
+				fetcher = b
+	for i in attackers.size():
+		var b := attackers[i]
+		var off := Vector3(cos(float(i) * 2.1), 0.0, sin(float(i) * 2.1)) * 2.2
+		b.goal_look = mid + Vector3.UP * 1.5
+		if _bomb_state == "planted":
+			b.goal = _bomb_pos + off
+			b.goal_action = "hold"
+		elif b == _bomb_carrier:
+			b.goal = site_c
+			b.goal_action = "plant"
+		elif b == fetcher:
+			b.goal = _bomb_pos
+			b.goal_action = ""
+		else:
+			b.goal = site_c + off
+			b.goal_action = "hold"
+
+	# Defenders.
+	var defuser: Bot = null
+	if _bomb_state == "planted":
+		var best := INF
+		for b: Bot in defenders:
+			var d := b.global_position.distance_to(_bomb_pos)
+			if d < best:
+				best = d
+				defuser = b
+	for i in defenders.size():
+		var b := defenders[i]
+		b.goal_look = a + Vector3.UP * 1.5
+		if _bomb_state == "planted":
+			if b == defuser:
+				b.goal = _bomb_pos
+				b.goal_action = "defuse"
+			else:
+				b.goal = _bomb_pos + Vector3(2.0, 0.0, 2.0 * float(i - 1))
+				b.goal_action = "hold"
+		else:
+			# 5v5: two on A, two on B, one anchoring mid (fewer bots fill A, B, mid first).
+			var sa := _site_pos("A")
+			var sb := _site_pos("B")
+			var spots := [sa, sb, mid + Vector3(6.0, 0.0, 0.0), sa + Vector3(3.0, 0.0, -2.0 * signf(sa.z)), sb + Vector3(3.0, 0.0, -2.0 * signf(sb.z))]
+			b.goal = spots[i % spots.size()]
+			b.goal_action = "hold"
+
+
+# --- Spectating (Bomb mode, after you die) -----------------------------------
+
+func _update_spectator(delta: float) -> void:
+	if mode != "Bomb" or player == null or player.alive:
+		if _spectating != null:
+			_stop_spectating()
+		return
+	if _spectating == null or not _spectating.alive:
+		_spectating = null
+		for b: Bot in bots:
+			if b.team == 0 and b.alive:
+				_spectating = b
+				break
+		if _spectating == null:
+			_stop_spectating()
+			return
+		_spectate_cam.current = true
+		_spectate_cam.global_position = _spectating.global_position + Vector3.UP * 2.0
+	var s := _spectating
+	var fwd := -s.global_transform.basis.z
+	var want := s.global_position + Vector3.UP * 2.1 - fwd * 2.6 + s.global_transform.basis.x * 0.6
+	_spectate_cam.global_position = _spectate_cam.global_position.lerp(want, clampf(delta * 8.0, 0.0, 1.0))
+	_spectate_cam.look_at(s.global_position + Vector3.UP * 1.5 + fwd * 6.0, Vector3.UP)
+	if state == State.PLAYING and _fight_banner_t <= 0.0:
+		hud.show_center("")
+		hud.set_objective("SPECTATING  %s" % s.display_name.to_upper())
+
+
+func _stop_spectating() -> void:
+	_spectating = null
+	if player != null and is_instance_valid(player) and player.camera != null:
+		player.camera.current = true
+
+
+# --- End of match -------------------------------------------------------------
+
+func _end_match() -> void:
+	state = State.MATCH_OVER
+	_stop_spectating()
+	var won: bool = score_player > score_bot
+	var margin := -1
+	if mode == "Team DM":
+		margin = clampi(ceili(absf(float(score_player - score_bot)) / 5.0), 1, 3)
+	var result: Dictionary = Meta.record_match(
+		won, _fired, _hit, _headshots, _kills, _deaths,
+		int(opponent.get("rating", -1)), score_player, score_bot, last_map,
+		str(opponent.get("name", "")), mode, margin)
+	result["score_text"] = "%d - %d" % [score_player, score_bot]
+	result["opponent"] = opponent
+	result["map"] = last_map
+	result["mode"] = mode
+	result["kills"] = _kills
+	result["deaths"] = _deaths
+	result["accuracy"] = 0.0 if _fired == 0 else float(_hit) / float(_fired) * 100.0
+	result["headshots"] = _headshots
+	hud.visible = false
+	hud.show_center("")
+	menu.show_results(result)

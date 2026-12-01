@@ -1,0 +1,931 @@
+class_name Actor
+extends CharacterBody3D
+## Shared base for the player and the bot in PeakShot.
+## Counter-Strike style movement (bhop + air-strafe + counter-strafing),
+## full arsenal, raycast hit detection, headshots, and procedural sound/FX.
+
+signal died
+signal health_changed(hp: int, max_hp: int)
+signal weapon_changed(weapon_name: String, ammo: int, reserve: int, is_melee: bool)
+signal shot(hit: bool, headshot: bool, killed: bool)
+signal zoom_changed(level: int)
+
+const Stats := preload("res://peapshot/weapon_stats.gd")
+const Fx := preload("res://peapshot/fx.gd")
+const TAG_TIME := 0.3          # CS "tagging": getting shot slows you down briefly
+const TAG_SPEED := 0.6
+
+# Standard CS health scale
+const MAX_HP := 100
+
+# --- Movement tuning (Quake/Source physics) --------------------------------
+const GRAVITY := 24.0
+const JUMP_VELOCITY := 7.6
+const BASE_SPEED := 9.0
+const WALK_SPEED_MULT := 0.52
+const CROUCH_SPEED_MULT := 0.45
+const ACCEL := 13.0
+const FRICTION := 8.5
+const AIR_ACCEL := 38.0
+const AIR_WISH_CAP := 1.6
+const BHOP_BOOST := 1.04
+const MAX_BHOP_SPEED := 17.0
+
+# --- Weapons (CS Arsenal) --------------------------------------------------
+const W_AWM := 0        # AWP: 1-shot body & head
+const W_KNIFE := 1      # Knife: fast melee
+const W_GLOCK := 2      # Glock: secondary pistol
+const W_DEAGLE := 3     # Desert Eagle: 1-tap headshot cannon
+const W_SMG := 4        # SMG: high fire rate spray
+const W_SHOTGUN := 5    # Shotgun: multi-pellet close range
+const W_SCOUT := 6      # SSG 08: mobile sniper, 1-tap headshot
+
+# AWM / AWP
+const AWM_MAG := 5
+const AWM_RESERVE := 25
+const AWM_RELOAD_TIME := 2.4
+const AWM_SPEED_MULT := 0.88
+
+# Knife
+const KNIFE_SPEED_MULT := 1.20
+
+# Glock
+const GLOCK_MAG := 20
+const GLOCK_RESERVE := 60
+const GLOCK_RELOAD_TIME := 1.5
+const GLOCK_SPEED_MULT := 1.05
+
+# Desert Eagle
+const DEAGLE_MAG := 7
+const DEAGLE_RESERVE := 35
+const DEAGLE_RELOAD_TIME := 1.8
+const DEAGLE_SPEED_MULT := 1.0
+
+# SMG (MP9 / MAC-10 style)
+const SMG_MAG := 30
+const SMG_RESERVE := 90
+const SMG_RELOAD_TIME := 2.0
+const SMG_SPEED_MULT := 1.12
+
+# Shotgun
+const SHOTGUN_MAG := 6
+const SHOTGUN_RESERVE := 30
+const SHOTGUN_RELOAD_TIME := 2.2
+const SHOTGUN_SPEED_MULT := 0.95
+
+# Scout (SSG 08)
+const SCOUT_MAG := 10
+const SCOUT_RESERVE := 40
+const SCOUT_RELOAD_TIME := 2.1
+const SCOUT_SPEED_MULT := 1.04
+
+const DEFAULT_MAG := {
+	W_AWM: AWM_MAG, W_KNIFE: -1, W_GLOCK: GLOCK_MAG, W_DEAGLE: DEAGLE_MAG,
+	W_SMG: SMG_MAG, W_SHOTGUN: SHOTGUN_MAG, W_SCOUT: SCOUT_MAG,
+}
+const DEFAULT_RESERVE := {
+	W_AWM: AWM_RESERVE, W_KNIFE: -1, W_GLOCK: GLOCK_RESERVE, W_DEAGLE: DEAGLE_RESERVE,
+	W_SMG: SMG_RESERVE, W_SHOTGUN: SHOTGUN_RESERVE, W_SCOUT: SCOUT_RESERVE,
+}
+
+# --- Sniper Zooms (AWM has dual zoom 38° & 16°; Scout has 35°) ------------
+const FOV_HIP := 78.0
+
+
+## Hip-fire FOV from the settings (scoped FOVs stay fixed).
+func hip_fov() -> float:
+	return float(Meta.fov) if has_node("/root/Meta") else FOV_HIP
+
+const ZOOM_FOVS := {
+	W_AWM: [38.0, 16.0],
+	W_SCOUT: [35.0],
+	W_GLOCK: [58.0],
+	W_DEAGLE: [56.0],
+	W_SMG: [62.0],
+	W_SHOTGUN: [66.0],
+}
+const ZOOM_SENS := {
+	W_AWM: [0.5, 0.25],
+	W_SCOUT: [0.5],
+	W_GLOCK: [0.82],
+	W_DEAGLE: [0.78],
+	W_SMG: [0.85],
+	W_SHOTGUN: [0.9],
+}
+
+var hp: int = MAX_HP
+var alive := true
+var frozen := true
+
+var weapon: int = W_AWM
+var ammo: int = AWM_MAG
+var reserve: int = AWM_RESERVE
+var reloading := false
+var zoom_level := 0
+var _zoom_held := false   # состояние зажатого аима (Shift)
+var _zoom_hold_t := 0.0
+const MIN_AIM_HOLD := 0.12
+var fire_rate_mult := 1.0
+
+# --- Combat state (recoil / accuracy) ---
+var _punch := Vector2.ZERO        # view punch: x = pitch up, y = yaw (radians)
+var _burst_idx := 0               # which bullet of the current spray we are on
+var _since_shot := 99.0           # seconds since the last shot
+var _fire_inacc := 0.0            # inaccuracy accumulated by shooting (radians)
+
+var is_crouching := false
+var is_walking := false
+
+var display_name := "Actor"
+var camera: Camera3D
+var collision_shape: CollisionShape3D
+
+# --- Teams & match info ---
+var team := 0                    # 0 = the player's side, 1 = the enemy side
+var busy := false                # planting / defusing: cannot move or shoot
+var spawn_protect := 0.0         # seconds of invulnerability after a respawn
+var last_attacker: Actor = null  # who dealt the last damage (for the kill feed)
+var last_hit_head := false
+var last_weapon := ""
+var last_hit_dir := Vector3.ZERO   # flat direction the last bullet pushed us (for knockback)
+var last_damage := 0
+var _tag_t := 0.0
+var _head: Area3D
+var _head_base_y := 1.6
+
+var _fire_cd := 0.0
+var _reload_t := 0.0
+var _step_timer := 0.0
+var _self_rids: Array[RID] = []
+var _mag := {}
+var _reserve := {}
+
+
+func _ready() -> void:
+	camera = get_node_or_null("Camera") as Camera3D
+	collision_shape = get_node_or_null("Collision") as CollisionShape3D
+	_head = get_node_or_null("Head") as Area3D
+	if _head != null:
+		_head_base_y = _head.position.y
+	add_to_group("actors")
+	_collect_rids()
+	_reset_ammo()
+
+
+## Plays a sound from this actor: full volume for the local player, positional for everyone else.
+func _snd(sound_name: String, pitch_range: float = 0.04, volume_db: float = 0.0) -> void:
+	if not has_node("/root/Sounds"):
+		return
+	if camera != null and camera.current:
+		Sounds.play(sound_name, pitch_range, volume_db)
+	else:
+		Sounds.play_at(sound_name, global_position, pitch_range, volume_db)
+
+
+## True while this actor is making noise the bots can hear (shooting, or running).
+func is_loud() -> bool:
+	if not alive:
+		return false
+	return _since_shot < 0.35
+
+
+func is_running() -> bool:
+	return alive and is_on_floor() and not is_walking and not is_crouching \
+		and Vector2(velocity.x, velocity.z).length() > BASE_SPEED * 0.55
+
+
+func _reset_ammo() -> void:
+	_mag = DEFAULT_MAG.duplicate()
+	_reserve = DEFAULT_RESERVE.duplicate()
+	_sync_ammo()
+
+
+func _sync_ammo() -> void:
+	ammo = int(_mag.get(weapon, 0))
+	reserve = int(_reserve.get(weapon, 0))
+
+
+func _commit_ammo() -> void:
+	_mag[weapon] = ammo
+	_reserve[weapon] = reserve
+
+
+func mag_size() -> int:
+	return int(DEFAULT_MAG.get(weapon, AWM_MAG))
+
+
+func reload_time() -> float:
+	match weapon:
+		W_GLOCK: return GLOCK_RELOAD_TIME
+		W_DEAGLE: return DEAGLE_RELOAD_TIME
+		W_SMG: return SMG_RELOAD_TIME
+		W_SHOTGUN: return SHOTGUN_RELOAD_TIME
+		W_SCOUT: return SCOUT_RELOAD_TIME
+		_: return AWM_RELOAD_TIME
+
+
+func _collect_rids() -> void:
+	_self_rids = [get_rid()]
+	for child in get_children():
+		if child is Area3D:
+			_self_rids.append((child as Area3D).get_rid())
+		elif child is CollisionObject3D:
+			_self_rids.append((child as CollisionObject3D).get_rid())
+
+
+func _physics_process(delta: float) -> void:
+	_fire_cd = maxf(_fire_cd - delta, 0.0)
+	spawn_protect = maxf(spawn_protect - delta, 0.0)
+	_tick_combat(delta)
+	if reloading:
+		_reload_t -= delta
+		if _reload_t <= 0.0:
+			_finish_reload()
+
+	if not alive or frozen:
+		velocity = Vector3.ZERO
+		move_and_slide()
+		_update_aim(delta)
+		_think(delta)
+		return
+
+	if busy:
+		# Planting / defusing: rooted in place, can still look around.
+		_think(delta)
+		_update_aim(delta)
+		velocity.x = 0.0
+		velocity.z = 0.0
+		if not is_on_floor():
+			velocity.y -= GRAVITY * delta
+		move_and_slide()
+		return
+
+	_think(delta)
+	_update_aim(delta)
+	_handle_weapon_switch()
+
+	if _want_reload() and can_reload():
+		start_reload()
+
+	_update_aim_zoom()
+	_move(delta)
+
+	if _want_fire() and _fire_cd <= 0.0 and not reloading:
+		fire()
+
+
+# --- Movement --------------------------------------------------------------
+
+func _move(delta: float) -> void:
+	is_crouching = _want_crouch()
+	is_walking = _want_walk()
+
+	# Smooth camera height adjustment for crouch
+	if camera != null:
+		var target_cam_y := 1.05 if is_crouching else 1.6
+		camera.position.y = lerpf(camera.position.y, target_cam_y, clampf(delta * 14.0, 0.0, 1.0))
+	# The head hitbox follows the crouch, so crouching really protects your head.
+	if _head != null:
+		var target_head_y := _head_base_y - 0.55 if is_crouching else _head_base_y
+		_head.position.y = lerpf(_head.position.y, target_head_y, clampf(delta * 14.0, 0.0, 1.0))
+
+	var wish := _wish_direction()
+	var current_speed_mult := _speed_mult()
+	if _tag_t > 0.0:
+		_tag_t -= delta
+		current_speed_mult *= TAG_SPEED
+	if zoom_level > 0:
+		# Scoping in slows you down, a lot for the sniper rifles (as in CS).
+		current_speed_mult *= 0.5 if bool(Stats.get_stats(weapon).get("needs_scope", false)) else 0.85
+	if is_crouching:
+		current_speed_mult *= CROUCH_SPEED_MULT
+	elif is_walking:
+		current_speed_mult *= WALK_SPEED_MULT
+
+	if is_on_floor():
+		if _want_jump():
+			velocity.y = JUMP_VELOCITY
+			_apply_bhop_boost()
+		else:
+			if velocity.y < 0.0:
+				velocity.y = 0.0
+			_apply_friction(delta)
+		_accelerate(wish, BASE_SPEED * current_speed_mult, ACCEL, delta)
+
+		# Footstep audio
+		var horiz_speed := Vector2(velocity.x, velocity.z).length()
+		if horiz_speed > 2.0 and not is_walking and not is_crouching:
+			_step_timer -= delta * (horiz_speed / BASE_SPEED)
+			if _step_timer <= 0.0:
+				_step_timer = 0.36
+				_snd("footstep", 0.08, -10.0)
+	else:
+		velocity.y -= GRAVITY * delta
+		_accelerate(wish, AIR_WISH_CAP, AIR_ACCEL, delta)
+
+	move_and_slide()
+
+
+func _wish_direction() -> Vector3:
+	var inp := _move_input()
+	if inp.length_squared() < 0.01:
+		return Vector3.ZERO
+	var b := global_transform.basis
+	var dir := b.x * inp.x + (-b.z) * inp.y
+	dir.y = 0.0
+	if dir.length() < 0.001:
+		return Vector3.ZERO
+	return dir.normalized()
+
+
+func _apply_bhop_boost() -> void:
+	var horiz := Vector3(velocity.x, 0.0, velocity.z)
+	var sp := horiz.length()
+	if sp < 3.5:
+		return
+	var boosted := minf(sp * BHOP_BOOST, MAX_BHOP_SPEED)
+	velocity.x = horiz.x / sp * boosted
+	velocity.z = horiz.z / sp * boosted
+
+
+func _apply_friction(delta: float) -> void:
+	var horiz := Vector3(velocity.x, 0.0, velocity.z)
+	var speed := horiz.length()
+	if speed < 0.1:
+		return
+	var drop := speed * FRICTION * delta
+	var new_speed := maxf(speed - drop, 0.0)
+	var factor := new_speed / speed
+	velocity.x *= factor
+	velocity.z *= factor
+
+
+func _accelerate(dir: Vector3, wish_speed: float, accel: float, delta: float) -> void:
+	if dir.length_squared() < 0.001:
+		return
+	var current := velocity.dot(dir)
+	var add := wish_speed - current
+	if add <= 0.0:
+		return
+	var accel_speed := minf(accel * wish_speed * delta, add)
+	velocity += dir * accel_speed
+
+
+func _speed_mult() -> float:
+	match weapon:
+		W_KNIFE: return KNIFE_SPEED_MULT
+		W_GLOCK: return GLOCK_SPEED_MULT
+		W_DEAGLE: return DEAGLE_SPEED_MULT
+		W_SMG: return SMG_SPEED_MULT
+		W_SHOTGUN: return SHOTGUN_SPEED_MULT
+		W_SCOUT: return SCOUT_SPEED_MULT
+		_: return AWM_SPEED_MULT
+
+
+# --- Weapons ---------------------------------------------------------------
+
+func weapon_name() -> String:
+	match weapon:
+		W_KNIFE: return "KNIFE"
+		W_GLOCK: return "GLOCK"
+		W_DEAGLE: return "DEAGLE"
+		W_SMG: return "SMG"
+		W_SHOTGUN: return "SHOTGUN"
+		W_SCOUT: return "SCOUT"
+		_: return "AWM"
+
+
+func _handle_weapon_switch() -> void:
+	var sel := _want_weapon()
+	if sel >= 0 and sel != weapon:
+		equip(sel)
+
+
+func equip(w: int) -> void:
+	if w == weapon:
+		return
+	_commit_ammo()
+	reloading = false
+	weapon = w
+	set_zoom(0)
+	_sync_ammo()
+	_fire_cd = maxf(_fire_cd, 0.22 if weapon == W_KNIFE else 0.14)
+	_emit_weapon()
+
+
+# --- Aim zoom (Right-click toggle) -----------------------------------------
+
+func _zoom_fovs() -> Array:
+	return ZOOM_FOVS.get(weapon, [])
+
+
+func _zoom_sens() -> Array:
+	return ZOOM_SENS.get(weapon, [])
+
+
+func max_zoom() -> int:
+	return _zoom_fovs().size()
+
+
+func is_zoomed() -> bool:
+	return zoom_level > 0
+
+
+func zoom_sensitivity_scale() -> float:
+	var sens: Array = _zoom_sens()
+	if zoom_level <= 0 or zoom_level > sens.size():
+		return 1.0
+	return float(sens[zoom_level - 1])
+
+
+func _zoom_fov(level: int) -> float:
+	var fovs: Array = _zoom_fovs()
+	if level <= 0 or level > fovs.size():
+		return hip_fov()
+	return float(fovs[level - 1])
+
+
+## Оригинальная механика: Shift зажал = прицел (зум), отпустил = автоматический выстрел.
+## Weapon zoom is configured per weapon; releasing aim fires a shot.
+func _update_aim_zoom() -> void:
+	var can_zoom := max_zoom() > 0 and alive and not frozen
+	var held := can_zoom and _want_zoom_held()
+	if held:
+		_zoom_hold_t += get_physics_process_delta_time()
+	if held and not _zoom_held:
+		_zoom_hold_t = 0.0
+		set_zoom(1)
+	elif not held and _zoom_held:
+		var was_aiming := zoom_level > 0
+		# Fire BEFORE un-scoping: the shot must use the scoped accuracy
+		# (it used to un-scope first, so every release shot was a 5° no-scope).
+		# A blip shorter than MIN_AIM_HOLD (stray key event) never fires.
+		if was_aiming and _zoom_hold_t >= MIN_AIM_HOLD and alive and not frozen \
+				and not reloading and _fire_cd <= 0.0 and not busy:
+			fire()
+		set_zoom(0)
+	_zoom_held = held
+
+
+## Drop the aim without shooting (window lost focus, menus...).
+func cancel_aim() -> void:
+	_zoom_held = false
+	_zoom_hold_t = 0.0
+	if zoom_level > 0:
+		set_zoom(0)
+
+
+func set_zoom(level: int) -> void:
+	zoom_level = clampi(level, 0, max_zoom())
+	if camera != null:
+		camera.fov = _zoom_fov(zoom_level)
+	zoom_changed.emit(zoom_level)
+
+
+func can_reload() -> bool:
+	return weapon != W_KNIFE and not reloading and ammo < mag_size() and reserve > 0
+
+
+func start_reload() -> void:
+	if not can_reload():
+		return
+	reloading = true
+	_reload_t = reload_time()
+	set_zoom(0)
+	_snd("reload", 0.05, -3.0)
+
+
+func _finish_reload() -> void:
+	reloading = false
+	var need := mag_size() - ammo
+	var take := mini(need, reserve)
+	ammo += take
+	reserve -= take
+	_commit_ammo()
+	_emit_weapon()
+
+
+func fire() -> void:
+	if weapon == W_KNIFE:
+		_snd("knife")
+		_fire_knife()
+		_since_shot = 0.0
+		return
+	if ammo <= 0:
+		start_reload()
+		return
+	_snd(weapon_name().to_lower())
+	_shoot(Stats.get_stats(weapon))
+
+
+# --- Recoil, accuracy and damage (CS style; numbers live in weapon_stats.gd) ---
+
+func _tick_combat(delta: float) -> void:
+	_since_shot += delta
+	if weapon == W_KNIFE:
+		_punch *= exp(-10.0 * delta)
+		return
+	var s: Dictionary = Stats.get_stats(weapon)
+	var firing := _since_shot < maxf(float(s["fire_time"]) * 1.6, 0.12)
+	var rate := float(s["decay_fire"]) if firing else float(s["decay_idle"])
+	_punch *= exp(-rate * delta)
+	_fire_inacc = maxf(_fire_inacc - deg_to_rad(float(s["fire_recover"])) * delta, 0.0)
+	if _since_shot > float(s["reset_time"]):
+		_burst_idx = 0
+
+
+## Current cone half-angle (radians) the next bullet will be spread within.
+func _current_inaccuracy(s: Dictionary) -> float:
+	var base := 0.0
+	if bool(s["needs_scope"]):
+		# Duelists without a camera (the bot) count as scoped; players must really scope in.
+		var scoped := zoom_level > 0 or camera == null
+		base = float(s["stand_scoped"] if scoped else s["stand_unscoped"])
+	else:
+		base = float(s["stand"])
+	if is_crouching:
+		base *= float(s["crouch_mult"])
+	var speed := Vector2(velocity.x, velocity.z).length()
+	var max_speed := BASE_SPEED * _speed_mult()
+	# Walking slowly / counter-strafing is accurate; only real running spreads bullets.
+	var threshold := 0.42 * max_speed
+	var move_factor := clampf((speed - threshold) / maxf(max_speed - threshold, 0.1), 0.0, 1.3)
+	var spread := base + float(s["move"]) * move_factor
+	if not is_on_floor():
+		spread += float(s["air"])
+	return deg_to_rad(spread) + _fire_inacc
+
+
+## Spread the crosshair should show for the equipped weapon (radians).
+func current_spread() -> float:
+	if weapon == W_KNIFE:
+		return 0.0
+	return _current_inaccuracy(Stats.get_stats(weapon))
+
+
+## Where a bullet flies before inaccuracy: the camera for the player (so it already
+## includes the view punch), or the aim direction plus part of the punch for the bot.
+func _shot_direction() -> Vector3:
+	var d := get_aim_direction()
+	if camera != null:
+		return d
+	var right := d.cross(Vector3.UP)
+	if right.length_squared() < 0.0001:
+		return d
+	right = right.normalized()
+	var follow := _recoil_follow()
+	return d.rotated(right, _punch.x * follow).rotated(Vector3.UP, _punch.y * follow).normalized()
+
+
+## How much of the view punch moves the bot's bullets (1 = no recoil control at all).
+func _recoil_follow() -> float:
+	return 0.35
+
+
+## Uniformly random direction inside a cone of half-angle `radius` around `dir`.
+func _cone(dir: Vector3, radius: float) -> Vector3:
+	if radius <= 0.00001:
+		return dir
+	var ref := Vector3.UP if absf(dir.y) < 0.99 else Vector3.RIGHT
+	var right := dir.cross(ref).normalized()
+	var up := right.cross(dir).normalized()
+	var ang := randf() * TAU
+	var r := tan(radius) * sqrt(randf())
+	return (dir + right * cos(ang) * r + up * sin(ang) * r).normalized()
+
+
+func _shoot(s: Dictionary) -> void:
+	ammo -= 1
+	_fire_cd = float(s["fire_time"]) * fire_rate_mult
+	var origin := get_aim_origin()
+	var base_dir := _shot_direction()
+	var inacc := _current_inaccuracy(s)
+	var shot_range := float(s["range"])
+	var any_hit := false
+	var any_head := false
+	var any_kill := false
+	for i in int(s["pellets"]):
+		var dir := _cone(base_dir, inacc)
+		var res := _ray(origin, origin + dir * shot_range)
+		if i == 0:
+			_tracer(origin, dir, res, shot_range)
+		var info := _resolve_hit(res, s, origin)
+		any_hit = any_hit or bool(info["hit"])
+		any_head = any_head or bool(info["head"])
+		any_kill = any_kill or bool(info["killed"])
+	_spawn_muzzle_flash(origin, base_dir)
+	shot.emit(any_hit, any_head, any_kill)
+
+	# The bullet has left: now the gun kicks and gets less accurate.
+	_punch += Stats.kick(weapon, _burst_idx)
+	_fire_inacc = minf(_fire_inacc + deg_to_rad(float(s["fire_add"])), deg_to_rad(float(s["fire_max"])))
+	_burst_idx += 1
+	_since_shot = 0.0
+	if bool(s["unscope_on_shot"]) and zoom_level > 0:
+		set_zoom(0)
+	_commit_ammo()
+	_emit_weapon()
+
+
+func _fire_knife() -> void:
+	var s: Dictionary = Stats.get_stats(W_KNIFE)
+	_fire_cd = float(s["fire_time"]) * fire_rate_mult
+	var origin := get_aim_origin()
+	var dir := get_aim_direction()
+	var res := _ray(origin, origin + dir * float(s["range"]))
+	var info := _resolve_hit(res, s, origin)
+	shot.emit(info["hit"], info["head"], info["killed"])
+
+
+# --- Tracers, Muzzle Flash & Impacts ---------------------------------------
+
+func _spawn_muzzle_flash(origin: Vector3, dir: Vector3) -> void:
+	var parent := get_parent()
+	if parent == null:
+		return
+	var flash := OmniLight3D.new()
+	flash.light_color = Color(1.0, 0.88, 0.55)
+	flash.light_energy = 3.5
+	flash.omni_range = 3.5
+	parent.add_child(flash)
+	flash.global_position = origin + dir * 0.7
+	var tw := flash.create_tween()
+	tw.tween_property(flash, "light_energy", 0.0, 0.06)
+	tw.tween_callback(flash.queue_free)
+
+
+func _tracer(origin: Vector3, dir: Vector3, res: Dictionary, max_range: float) -> void:
+	var start := origin + dir * 0.8
+	var end := origin + dir * max_range
+	if not res.is_empty():
+		end = res.get("position", end)
+	if start.distance_to(end) < 0.4:
+		return
+	var parent := get_parent()
+	if parent == null:
+		return
+
+	var tracer := MeshInstance3D.new()
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(0.016, 0.016, start.distance_to(end))
+	tracer.mesh = mesh
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(1.0, 0.94, 0.62, 0.45)
+	mat.emission_enabled = true
+	mat.emission = Color(1.0, 0.9, 0.55)
+	mat.emission_energy_multiplier = 3.0
+	tracer.material_override = mat
+	parent.add_child(tracer)
+
+	var mid := (start + end) * 0.5
+	tracer.global_position = mid
+	var up := Vector3.UP if absf(dir.dot(Vector3.UP)) < 0.99 else Vector3.RIGHT
+	tracer.look_at(mid + dir, up)
+
+	var tw := tracer.create_tween()
+	tw.tween_property(mat, "albedo_color", Color(1.0, 0.94, 0.62, 0.0), 0.16)
+	tw.parallel().tween_property(mat, "emission_energy_multiplier", 0.0, 0.16)
+	tw.tween_callback(tracer.queue_free)
+
+
+func _ray(from: Vector3, to: Vector3) -> Dictionary:
+	var space := get_world_3d().direct_space_state
+	var q := PhysicsRayQueryParameters3D.create(from, to)
+	q.collision_mask = 0b111  # world (1) + bodies (2) + head hitboxes (4)
+	q.collide_with_areas = true
+	q.exclude = _ray_excludes()
+	return space.intersect_ray(q)
+
+
+## Bullets pass through yourself, your team-mates (no friendly fire) and dead bodies.
+func _ray_excludes() -> Array[RID]:
+	var ex: Array[RID] = _self_rids.duplicate()
+	if not is_inside_tree():
+		return ex
+	for n: Node in get_tree().get_nodes_in_group("actors"):
+		var a := n as Actor
+		if a != null and a != self and (a.team == team or not a.alive):
+			ex.append_array(a._self_rids)
+	return ex
+
+
+func _resolve_hit(res: Dictionary, s: Dictionary, origin: Vector3) -> Dictionary:
+	var none := {"hit": false, "head": false, "killed": false}
+	if res.is_empty():
+		return none
+	var hit_pos: Vector3 = res.get("position", Vector3.ZERO)
+	var hit_normal: Vector3 = res.get("normal", Vector3.UP)
+	var collider: Object = res.get("collider")
+	var is_head := false
+	var target: Object = collider
+	if collider is Area3D and (collider as Area3D).is_in_group("head"):
+		is_head = true
+		target = (collider as Node).get_parent()
+	if target == self:
+		return none
+	if target is Actor and target.has_method("take_damage"):
+		var victim := target as Actor
+		var dmg := maxi(int(round(_damage_for(s, victim, hit_pos, origin, is_head))), 1)
+		var was_alive := victim.alive
+		victim.take_damage(dmg, is_head, global_position, self)
+		var dir := (hit_pos - origin).normalized()
+		var parent := get_parent() as Node3D
+		if parent != null and was_alive:
+			Fx.blood_burst(parent, hit_pos, dir, is_head)
+			Fx.blood_splats(parent, hit_pos, dir, victim._self_rids, is_head or not victim.alive)
+			if is_head:
+				_spawn_hit_spark(hit_pos, true)
+			if camera != null:
+				Fx.damage_number(parent, hit_pos, dmg, is_head, not victim.alive)
+		return {"hit": true, "head": is_head, "killed": was_alive and not victim.alive}
+	else:
+		_spawn_wall_impact(hit_pos, hit_normal)
+	return none
+
+
+## CS damage: distance falloff, then zone (head, stomach, legs); knife backstabs.
+func _damage_for(s: Dictionary, victim: Actor, hit_pos: Vector3, origin: Vector3, is_head: bool) -> float:
+	var dist := origin.distance_to(hit_pos)
+	if s.has("back_damage"):
+		var victim_forward := -victim.global_transform.basis.z
+		var attack_dir := (hit_pos - origin).normalized()
+		return float(s["back_damage"]) if victim_forward.dot(attack_dir) > 0.5 else float(s["damage"])
+	var dmg := float(s["damage"]) * pow(float(s["range_mod"]), dist * 39.4 / 500.0)
+	if is_head:
+		return dmg * float(s["head_mult"])
+	var height := hit_pos.y - victim.global_position.y
+	if height < 0.65:
+		dmg *= 0.75
+	elif height < 1.1:
+		dmg *= 1.25
+	return dmg
+
+
+func _spawn_hit_spark(pos: Vector3, is_head: bool) -> void:
+	var parent := get_parent()
+	if parent == null:
+		return
+	var particles := CPUParticles3D.new()
+	particles.emitting = true
+	particles.one_shot = true
+	particles.explosiveness = 0.95
+	particles.amount = 14 if is_head else 8
+	particles.lifetime = 0.28
+	particles.initial_velocity_min = 2.5
+	particles.initial_velocity_max = 5.0
+	particles.spread = 180.0
+	var pmesh := SphereMesh.new()
+	pmesh.radius = 0.03
+	pmesh.height = 0.06
+	var pmat := StandardMaterial3D.new()
+	pmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	pmat.albedo_color = Color(1.0, 0.85, 0.2) if is_head else Color(0.9, 0.15, 0.2)
+	pmesh.material = pmat
+	particles.mesh = pmesh
+	parent.add_child(particles)
+	particles.global_position = pos
+	var tw := particles.create_tween()
+	tw.tween_interval(0.35)
+	tw.tween_callback(particles.queue_free)
+
+
+func _spawn_wall_impact(pos: Vector3, normal: Vector3) -> void:
+	var parent := get_parent()
+	if parent == null:
+		return
+	var particles := CPUParticles3D.new()
+	particles.direction = normal
+	particles.emitting = true
+	particles.one_shot = true
+	particles.explosiveness = 0.92
+	particles.amount = 10
+	particles.lifetime = 0.22
+	particles.initial_velocity_min = 2.0
+	particles.initial_velocity_max = 4.5
+	particles.spread = 45.0
+	var pmesh := BoxMesh.new()
+	pmesh.size = Vector3(0.02, 0.02, 0.02)
+	var pmat := StandardMaterial3D.new()
+	pmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	pmat.albedo_color = Color(1.0, 0.9, 0.5)
+	pmesh.material = pmat
+	particles.mesh = pmesh
+	parent.add_child(particles)
+	particles.global_position = pos
+	var tw := particles.create_tween()
+	tw.tween_interval(0.3)
+	tw.tween_callback(particles.queue_free)
+
+
+# --- Damage & Health -------------------------------------------------------
+
+func take_damage(amount: int, is_head: bool, from_pos: Vector3, attacker: Actor = null) -> void:
+	if not alive or spawn_protect > 0.0:
+		return
+	if attacker != null and attacker != self and attacker.team == team:
+		return
+	last_attacker = attacker
+	last_hit_head = is_head
+	last_weapon = attacker.weapon_name() if attacker != null else ""
+	last_damage = amount
+	var push := global_position - from_pos
+	push.y = 0.0
+	last_hit_dir = push.normalized() if push.length() > 0.01 else -global_transform.basis.z
+	_tag_t = TAG_TIME
+	hp = maxi(hp - amount, 0)
+	health_changed.emit(hp, MAX_HP)
+	_on_damaged(is_head, from_pos)
+	if hp <= 0:
+		_die()
+
+
+func _on_damaged(_is_head: bool, _from_pos: Vector3) -> void:
+	pass
+
+
+func _die() -> void:
+	if not alive:
+		return
+	alive = false
+	busy = false
+	reloading = false
+	velocity = Vector3.ZERO
+	set_zoom(0)
+	_on_died()
+	died.emit()
+
+
+func reset_actor(pos: Vector3, yaw: float) -> void:
+	hp = MAX_HP
+	alive = true
+	frozen = true
+	busy = false
+	last_attacker = null
+	last_hit_head = false
+	last_weapon = ""
+	last_hit_dir = Vector3.ZERO
+	_tag_t = 0.0
+	_zoom_held = false
+	velocity = Vector3.ZERO
+	global_position = pos
+	rotation = Vector3(0.0, yaw, 0.0)
+	weapon = W_AWM
+	reloading = false
+	_reset_ammo()
+	zoom_level = 0
+	_fire_cd = 0.0
+	_reload_t = 0.0
+	_punch = Vector2.ZERO
+	_burst_idx = 0
+	_since_shot = 99.0
+	_fire_inacc = 0.0
+	is_crouching = false
+	is_walking = false
+	if camera != null:
+		camera.position = Vector3(0.0, 1.6, 0.0)
+		camera.fov = hip_fov()
+		camera.rotation = Vector3.ZERO
+	if _head != null:
+		_head.position.y = _head_base_y
+	_on_respawn()
+	_emit_weapon()
+
+
+func set_frozen(value: bool) -> void:
+	frozen = value
+	if frozen:
+		velocity = Vector3.ZERO
+
+
+func _emit_weapon() -> void:
+	weapon_changed.emit(weapon_name(), ammo, reserve, weapon == W_KNIFE)
+
+
+## Holding the use key (E): plant / defuse the bomb.
+func wants_use() -> bool:
+	return alive and not frozen and _want_use()
+
+
+# Virtual methods for subclasses
+func _on_died() -> void: pass
+func _on_respawn() -> void: pass
+func _want_use() -> bool: return false
+func _think(_delta: float) -> void: pass
+func _update_aim(_delta: float) -> void: pass
+func _move_input() -> Vector2: return Vector2.ZERO
+func _want_jump() -> bool: return false
+func _want_crouch() -> bool: return false
+func _want_walk() -> bool: return false
+func _want_fire() -> bool: return false
+func _want_reload() -> bool: return false
+func _want_zoom_held() -> bool: return false   # Shift зажат = аим
+func _want_weapon() -> int: return -1
+func get_aim_origin() -> Vector3:
+	return camera.global_position if camera != null else global_position + Vector3.UP * 1.55
+
+
+## Players aim exactly where the camera looks (pitch and punch included).
+func get_aim_direction() -> Vector3:
+	return -camera.global_transform.basis.z if camera != null else -global_transform.basis.z

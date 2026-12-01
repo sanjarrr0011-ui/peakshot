@@ -1,0 +1,27 @@
+[gd_scene load_steps=4 format=3 uid="uid://bpeapshotbot00001"]
+
+[ext_resource type="Script" path="res://bot.gd" id="1_bot"]
+
+[sub_resource type="CapsuleShape3D" id="Capsule_bot"]
+radius = 0.42
+height = 1.5
+
+[sub_resource type="SphereShape3D" id="Sphere_bot_head"]
+radius = 0.32
+
+[node name="Bot" type="CharacterBody3D"]
+collision_layer = 2
+collision_mask = 1
+script = ExtResource("1_bot")
+
+[node name="Collision" type="CollisionShape3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.75, 0)
+shape = SubResource("Capsule_bot")
+
+[node name="Head" type="Area3D" parent="." groups=["head"]]
+collision_layer = 4
+collision_mask = 0
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.62, 0)
+
+[node name="HeadShape" type="CollisionShape3D" parent="Head"]
+shape = SubResource("Sphere_bot_head")

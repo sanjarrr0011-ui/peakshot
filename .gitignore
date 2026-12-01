@@ -1,0 +1,11 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+
+# macOS
+.DS_Store
+
+# Ziva addon binaries (large, reinstall from the addon instead)
+/addons/ziva_agent/bin/
+/addons/ziva_agent/bin-deps/
+/addons/ziva_agent/zivacode/

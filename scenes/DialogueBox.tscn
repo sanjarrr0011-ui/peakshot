@@ -1,0 +1,52 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://scripts/dialogue_box.gd" id="1"]
+
+[sub_resource type="StyleBoxFlat" id="BoxStyle"]
+bg_color = Color(0, 0, 0, 0.92)
+border_width_left = 4
+border_width_top = 4
+border_width_right = 4
+border_width_bottom = 4
+border_color = Color(1, 1, 1, 1)
+
+[node name="DialogueBox" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+mouse_filter = 2
+script = ExtResource("1")
+
+[node name="Panel" type="Panel" parent="."]
+offset_left = 20.0
+offset_top = 350.0
+offset_right = 620.0
+offset_bottom = 464.0
+theme_override_styles/panel = SubResource("BoxStyle")
+
+[node name="Speaker" type="Label" parent="Panel"]
+offset_left = 18.0
+offset_top = 8.0
+offset_right = 300.0
+offset_bottom = 34.0
+theme_override_font_sizes/font_size = 17
+theme_override_colors/font_color = Color(1, 0.9, 0.4, 1)
+text = ""
+
+[node name="Text" type="Label" parent="Panel"]
+offset_left = 18.0
+offset_top = 38.0
+offset_right = 582.0
+offset_bottom = 106.0
+theme_override_font_sizes/font_size = 19
+autowrap_mode = 3
+
+[node name="Hint" type="Label" parent="Panel"]
+offset_left = 552.0
+offset_top = 80.0
+offset_right = 582.0
+offset_bottom = 108.0
+theme_override_font_sizes/font_size = 18
+text = "▼"
+horizontal_alignment = 1
