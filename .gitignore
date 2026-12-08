@@ -9,3 +9,6 @@
 /addons/ziva_agent/bin/
 /addons/ziva_agent/bin-deps/
 /addons/ziva_agent/zivacode/
+
+# Ziva AI addon: proprietary licence, not redistributable
+/addons/ziva_agent/
