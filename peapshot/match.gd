@@ -129,6 +129,10 @@ var friends_vs_host := true         # lobby option: friends join the other team
 
 
 func _ready() -> void:
+	# Browser / tablets: keep the 16:9 layout (bars on 4:3 iPads) so the HUD and the
+	# touch buttons never drift away from the screen edges.
+	if OS.has_feature("web") or DisplayServer.is_touchscreen_available():
+		get_tree().root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
 	# The controller, HUD and menus keep running while paused; the 3D world freezes.
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	world.process_mode = Node.PROCESS_MODE_PAUSABLE
@@ -177,6 +181,11 @@ func _build_environment() -> void:
 	environment.fog_density = 0.004
 	environment.fog_sun_scatter = 0.2
 
+	if OS.has_feature("web"):
+		# Browser / iPad: no glow, and render 3D at 80 % resolution (the HUD stays sharp).
+		environment.glow_enabled = false
+		environment.ssao_enabled = false
+		get_viewport().scaling_3d_scale = 0.8
 	var env_node := WorldEnvironment.new()
 	env_node.environment = environment
 	world.add_child(env_node)
@@ -188,7 +197,9 @@ func _build_environment() -> void:
 	sun.light_energy = 1.4
 	sun.light_color = Color(1.0, 0.93, 0.80)
 	sun.shadow_enabled = true
-	sun.directional_shadow_max_distance = 110.0
+	if OS.has_feature("web"):
+		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
+	sun.directional_shadow_max_distance = 60.0 if OS.has_feature("web") else 110.0
 	sun.shadow_bias = 0.05
 	sun.shadow_normal_bias = 1.5
 	world.add_child(sun)
@@ -235,11 +246,11 @@ func _input(event: InputEvent) -> void:
 		return
 	if get_tree().paused:
 		return
-	if hud.is_buy_open():
-		return  # clicks go to the buy menu buttons
+	if hud.is_buy_open() or hud.touch != null:
+		return  # clicks go to the buy menu buttons / touch screens never grab the mouse
 	if event is InputEventMouseButton and (event as InputEventMouseButton).pressed \
 			and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
-		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+		_grab_mouse()
 		get_viewport().set_input_as_handled()
 
 
@@ -255,7 +266,7 @@ func _pause() -> void:
 func _resume() -> void:
 	get_tree().paused = false
 	_pause_layer.visible = false
-	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	_grab_mouse()
 
 
 ## Pause screen: big title, RESUME and QUIT TO MENU buttons, ESC hint.
@@ -647,12 +658,13 @@ func _process(delta: float) -> void:
 				else:
 					_begin_round()
 
+	_update_touch()
 	if state != State.MENU and state != State.MATCH_OVER:
 		_update_spectator(delta)
 		_update_score_hud()
 		_update_radar(delta)
 		_update_scoreboard()
-		hud.set_mouse_hint(Input.mouse_mode != Input.MOUSE_MODE_CAPTURED)
+		hud.set_mouse_hint(Input.mouse_mode != Input.MOUSE_MODE_CAPTURED and hud.touch == null)
 	elif Input.mouse_mode != Input.MOUSE_MODE_VISIBLE:
 		# Menus always need a visible cursor.
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -1569,7 +1581,7 @@ func net_client_start(map_name: String, mode_name: String, roster: Array, my_pee
 	menu.hide()
 	hud.visible = true
 	state = State.COUNTDOWN
-	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	_grab_mouse()
 
 
 func net_apply_snapshot(data: Dictionary) -> void:
@@ -1689,8 +1701,26 @@ func net_host_left() -> void:
 		menu.show_main()
 
 
+## Mouse look needs a captured cursor; touch screens never capture (no pointer lock there).
+func _grab_mouse() -> void:
+	if hud != null and hud.touch != null:
+		return
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+## Touch controls are shown only while actually playing (not in menus or the buy menu).
+func _update_touch() -> void:
+	if hud.touch == null:
+		return
+	var playing := state == State.COUNTDOWN or state == State.PLAYING or state == State.ROUND_OVER
+	hud.touch.visible = playing and not hud.is_buy_open() and not _pause_layer.visible
+	if hud.touch.visible:
+		hud.set_mouse_hint(false)
+
+
 ## Client frame: send our state, keep the HUD in step with the host's snapshot.
 func _client_process(delta: float) -> void:
+	_update_touch()
 	if player == null or not is_instance_valid(player):
 		return
 	net.client_tick(delta, player)
@@ -1760,7 +1790,10 @@ func can_buy_now() -> bool:
 func toggle_buy_menu() -> void:
 	var open := not hud.is_buy_open() and can_buy_now()
 	hud.show_buy_menu(open)
-	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if open else Input.MOUSE_MODE_CAPTURED
+	if open:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	else:
+		_grab_mouse()
 	if open:
 		_refresh_buy()
 

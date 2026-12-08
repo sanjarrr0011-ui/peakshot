@@ -132,7 +132,8 @@ func build(map: Dictionary) -> void:
 		_add_prop(pr)
 
 	# Coloured light pools that give each map its mood (no shadows: cheap).
-	for p: Vector3 in map.get("lights", []):
+	# The browser build (iPad) skips the decorative lamps: lights are costly in WebGL.
+	for p: Vector3 in ([] if OS.has_feature("web") else map.get("lights", [])):
 		var light := OmniLight3D.new()
 		light.position = p
 		light.light_color = accent

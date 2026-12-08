@@ -691,6 +691,13 @@ func _net() -> Node:
 ## HOST a game (friends join with your IP) or JOIN a friend's game. The host then
 ## picks map + mode and presses PLAY for everyone. Bots fill the empty slots.
 func _build_online_panel(page: Control) -> void:
+	if OS.has_feature("web"):
+		# Browsers cannot open ENet connections: the web build plays against bots.
+		var note := _panel(page, Vector2(40, 336), Vector2(470, 120))
+		_label(note, Vector2(16, 10), Vector2(440, 26), "BROWSER VERSION", 17, CYAN)
+		var l := _label(note, Vector2(16, 40), Vector2(440, 70), "Play against bots here. Online matches with friends work in the desktop version (Godot).", 14, TEXT)
+		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		return
 	var box := _panel(page, Vector2(40, 336), Vector2(470, 326))
 	_label(box, Vector2(16, 8), Vector2(440, 26), "ONLINE  ·  play with friends", 17, CYAN)
 	_label(box, Vector2(16, 42), Vector2(90, 30), "Name", 14, DIM)

@@ -31,6 +31,7 @@ var _center: Label
 var _hint: Label
 var _hitmarker: Control
 var _nade_label: Label
+var touch: Control   # on-screen controls (touch screens only)
 var _money_label: Label
 var _buy_hint: Label
 var _buy_panel: PanelContainer
@@ -113,6 +114,11 @@ func _build() -> void:
 	_buy_hint = _make_label(root, Vector2(240, 150), Vector2(800, 26), 18, HORIZONTAL_ALIGNMENT_CENTER)
 	_buy_hint.add_theme_color_override("font_color", Color(0.45, 1.0, 0.5))
 	_build_buy_menu(root)
+	var TouchScript := load("res://peapshot/touch_controls.gd")
+	if TouchScript.wanted():
+		touch = TouchScript.new()
+		touch.visible = false
+		root.add_child(touch)
 	# Flashbang white-out, above everything else in the HUD.
 	_blind_rect = ColorRect.new()
 	_blind_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -156,6 +162,7 @@ func _build() -> void:
 
 	_hint = _make_label(root, Vector2(240, 622), Vector2(800, 22), 13, HORIZONTAL_ALIGNMENT_CENTER)
 	_hint.text = "WASD move  •  SHIFT walk  •  CTRL crouch  •  LMB shoot  •  RMB scope  •  1-4 slots  •  B buy  •  R reload  •  Q last weapon"
+	_hint.visible = touch == null
 	_hint.modulate = Color(1, 1, 1, 0.55)
 
 	# Hitmarker: four diagonal ticks around the crosshair (white hit, gold headshot, red kill).
@@ -719,6 +726,7 @@ func set_mode(mode_name: String) -> void:
 		_enemy_label.remove_theme_color_override("font_color")
 	var extra := "  •  E plant/defuse" if mode_name == "Bomb" else ""
 	_hint.text = "WASD move  •  SHIFT walk  •  CTRL crouch  •  LMB shoot  •  RMB scope  •  1-4 slots  •  B buy  •  R reload" + extra
+	_hint.visible = touch == null
 
 
 func set_score_text(text: String) -> void:

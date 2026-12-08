@@ -12,3 +12,7 @@
 
 # Ziva AI addon: proprietary licence, not redistributable
 /addons/ziva_agent/
+
+# Web build output (published separately to GitHub Pages)
+/build/
+/.claude/

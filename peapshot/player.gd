@@ -7,6 +7,7 @@ var mouse_sensitivity := 0.0022
 
 var _pitch := 0.0
 var _mouse_rel := Vector2.ZERO
+const Touch := preload("res://peapshot/touch_controls.gd")
 var _viewmodel: Node3D
 var _awm_root: Node3D
 var _knife_root: Node3D
@@ -38,7 +39,8 @@ func _ready() -> void:
 		camera.current = true
 		_build_viewmodel()
 		apply_skin(Meta.skin_index)
-	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	if not Touch.wanted():
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	weapon_changed.connect(_on_weapon_changed)
 	zoom_changed.connect(_on_zoom_changed)
 	_on_weapon_changed(weapon_name(), ammo, reserve, weapon == W_KNIFE)
@@ -388,6 +390,9 @@ func _on_zoom_changed(level: int) -> void:
 
 
 func _input(event: InputEvent) -> void:
+	# Touch screens: fingers drive the on-screen controls, not the fake mouse clicks.
+	if event.device == InputEvent.DEVICE_ID_EMULATION and Touch.active() != null:
+		return
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		_mouse_rel += (event as InputEventMouseMotion).relative
 	# ESC / click-to-capture are handled by match.gd. A click that only grabs the
@@ -452,6 +457,18 @@ func _toggle_buy() -> void:
 
 
 func _physics_process(delta: float) -> void:
+	var tc := Touch.active()
+	if tc != null and alive:
+		if tc.just("slot1"): equip(primary())
+		if tc.just("slot2"): equip(secondary())
+		if tc.just("slot3"): equip(W_KNIFE)
+		if tc.just("slot4"): equip(W_NADE)
+		if tc.just("buy"): _toggle_buy()
+		if tc.just("reload") and can_reload(): start_reload()
+	if tc != null and tc.just("pause"):
+		var root := get_tree().current_scene
+		if root != null and root.has_method("_pause"):
+			root._pause()
 	super._physics_process(delta)
 	_throw_req = -1
 	_lmb_just_pressed = false
@@ -459,6 +476,9 @@ func _physics_process(delta: float) -> void:
 
 
 func _update_aim(delta: float) -> void:
+	var tc := Touch.active()
+	if tc != null:
+		_mouse_rel += tc.take_look()
 	var sens := mouse_sensitivity * float(Meta.sensitivity) * zoom_sensitivity_scale()
 	rotation.y -= _mouse_rel.x * sens
 	_pitch = clampf(_pitch - _mouse_rel.y * sens, -1.5, 1.5)
@@ -538,6 +558,9 @@ func _on_damaged(is_head: bool, from_pos: Vector3) -> void:
 
 func _move_input() -> Vector2:
 	var v := Vector2.ZERO
+	var tc := Touch.active()
+	if tc != null:
+		v += tc.move
 	if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT) or Input.is_action_pressed("move_right"): v.x += 1.0
 	if Input.is_physical_key_pressed(KEY_A) or Input.is_physical_key_pressed(KEY_LEFT) or Input.is_action_pressed("move_left"): v.x -= 1.0
 	if Input.is_physical_key_pressed(KEY_W) or Input.is_physical_key_pressed(KEY_UP) or Input.is_action_pressed("move_forward"): v.y += 1.0
@@ -546,10 +569,16 @@ func _move_input() -> Vector2:
 
 
 func _want_jump() -> bool:
+	var tc := Touch.active()
+	if tc != null and tc.just("jump"):
+		return true
 	return Input.is_physical_key_pressed(KEY_SPACE) or Input.is_action_pressed("jump")
 
 
 func _want_crouch() -> bool:
+	var tc := Touch.active()
+	if tc != null and tc.crouch_on:
+		return true
 	return Input.is_physical_key_pressed(KEY_CTRL) or Input.is_physical_key_pressed(KEY_C) or Input.is_action_pressed("crouch")
 
 
@@ -559,7 +588,8 @@ func _want_walk() -> bool:
 
 
 func _want_scope_toggle() -> bool:
-	return _rmb_just_pressed
+	var tc := Touch.active()
+	return _rmb_just_pressed or (tc != null and tc.just("scope"))
 
 
 var _has_focus := true
@@ -574,6 +604,10 @@ func _notification(what: int) -> void:
 
 
 func _want_fire() -> bool:
+	var tc := Touch.active()
+	if tc != null:
+		var auto := weapon == W_KNIFE or weapon == W_SMG or weapon == W_RIFLE or weapon == W_CARBINE
+		return tc.fire_held if auto else tc.just("fire")
 	if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED or not _has_focus:
 		return false
 	if weapon == W_KNIFE or weapon == W_SMG or weapon == W_RIFLE or weapon == W_CARBINE:
@@ -605,6 +639,9 @@ func _want_weapon() -> int:
 
 ## E = plant / defuse (Bomb mode).
 func _want_use() -> bool:
+	var tc := Touch.active()
+	if tc != null and tc.use_held:
+		return true
 	return Input.is_physical_key_pressed(KEY_E) or Input.is_action_pressed("use")
 
 
