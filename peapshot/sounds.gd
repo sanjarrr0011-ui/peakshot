@@ -6,7 +6,7 @@ extends Node
 var _streams: Dictionary = {}
 var _players: Array[AudioStreamPlayer] = []
 var _player_idx := 0
-const MAX_PLAYERS := 16
+const MAX_PLAYERS := 40   # rifles fire 10 shots/s with 1.5 s tails
 const SAMPLE_RATE := 22050
 
 
@@ -22,7 +22,7 @@ func _ready() -> void:
 func play(sound_name: String, pitch_range: float = 0.04, volume_db: float = 0.0) -> void:
 	if not _streams.has(sound_name):
 		return
-	var stream: AudioStreamWAV = _streams[sound_name]
+	var stream: AudioStream = _streams[sound_name]
 	var p := _players[_player_idx]
 	_player_idx = (_player_idx + 1) % MAX_PLAYERS
 	p.stream = stream
@@ -67,6 +67,13 @@ func _build_sounds() -> void:
 	_streams["reload"] = _synth_reload()
 	_streams["beep_low"] = _synth_beep(440.0, 0.08)
 	_streams["beep_high"] = _synth_beep(880.0, 0.16)
+	# Real gunshots (The Free Firearm Sound Library, CC0) replace the synthesised ones.
+	for gun: String in ["ak", "m4", "glock", "deagle", "smg", "shotgun", "awm", "scout"]:
+		var path := "res://assets/sounds/%s.wav" % gun
+		if ResourceLoader.exists(path):
+			var st := load(path) as AudioStream
+			if st != null:
+				_streams[gun] = st
 	_streams["win"] = _synth_fanfare(true)
 	_streams["loss"] = _synth_fanfare(false)
 

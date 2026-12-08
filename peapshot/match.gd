@@ -110,6 +110,8 @@ var _kills := 0
 var _deaths := 0
 
 
+var _sun: DirectionalLight3D
+var _sky_mat: ProceduralSkyMaterial
 var _route_progress := {}   # Bot -> index of its next lane waypoint (Bomb mode)
 var _buy_t := 0.0           # seconds of buy time left (Bomb mode)
 var _loss_streak := [0, 0]  # consecutive round losses per team (loss bonus)
@@ -166,6 +168,8 @@ func _build_environment() -> void:
 	world.add_child(env_node)
 
 	var sun := DirectionalLight3D.new()
+	_sun = sun
+	_sky_mat = sky_mat
 	sun.rotation_degrees = Vector3(-48.0, -35.0, 0.0)
 	sun.light_energy = 1.4
 	sun.light_color = Color(1.0, 0.93, 0.80)
@@ -413,6 +417,11 @@ func _start_match(map_name: String) -> void:
 	arena = Arena.new()
 	world.add_child(arena)
 	arena.build(current_map)
+	# Per-map mood: warm desert sun on Bazaar, cool overcast light at the Harbor.
+	if _sun != null:
+		_sun.light_color = current_map.get("sun", Color(1.0, 0.93, 0.80))
+	if _sky_mat != null:
+		_sky_mat.sky_top_color = current_map.get("sky", Color(0.28, 0.48, 0.78))
 	hud.set_radar_map(current_map)
 
 	player = PlayerScene.instantiate() as PeakPlayer
@@ -537,6 +546,7 @@ func _begin_round() -> void:
 		bb.goal_action = ""
 		bb.goal_look = Vector3.INF
 		bb.on_route = false
+		bb.set_side_model(_team_on_side_a(bb.team))
 		bb.set_bomb_carrier(false)
 	_respawn.clear()
 	_round_kills = 0

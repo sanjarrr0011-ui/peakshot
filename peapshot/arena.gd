@@ -42,15 +42,46 @@ static func get_wall_tex() -> ImageTexture:
 	return _wall_texture
 
 
+var _textures := {}          # kind ("wall", "floor", "wood", "metal") -> ambientCG folder name
+static var _mat_cache := {}  # "kind|color" -> StandardMaterial3D
+
+
+## Real PBR material (ambientCG CC0 maps, tiled in world space), tinted by `color`.
+func _pbr(kind: String, color: Color, tile: float) -> StandardMaterial3D:
+	var folder: String = _textures.get(kind, "")
+	if folder == "":
+		return null
+	var key := "%s|%s|%s" % [folder, color.to_html(), tile]
+	if _mat_cache.has(key):
+		return _mat_cache[key]
+	var base := "res://assets/textures/%s/" % folder
+	var mat := StandardMaterial3D.new()
+	mat.albedo_texture = load(base + "Color.jpg")
+	mat.normal_enabled = true
+	mat.normal_texture = load(base + "NormalGL.jpg")
+	mat.roughness_texture = load(base + "Roughness.jpg")
+	mat.roughness = 1.0
+	mat.uv1_triplanar = true
+	mat.uv1_world_triplanar = true
+	mat.uv1_scale = Vector3.ONE * tile
+	# Keep each map's palette: tint the photo texture toward the surface colour.
+	mat.albedo_color = Color(1, 1, 1).lerp(color * 1.5, 0.55)
+	if kind == "metal":
+		mat.metallic = 0.5
+	_mat_cache[key] = mat
+	return mat
+
+
 func build(map: Dictionary) -> void:
+	_textures = map.get("textures", {})
 	var bounds: float = float(map.get("bounds", 18.0))
 	var wall_h: float = float(map.get("wall_height", 6.0))
 	var floor_color: Color = map.get("floor_color", Color(0.25, 0.22, 0.20))
 	var wall_color: Color = map.get("wall_color", Color(0.35, 0.32, 0.28))
 	var accent: Color = map.get("accent", Color(0.65, 0.25, 0.15))
 
-	# Floor (metal plating texture, tiled in 3D so it never stretches).
-	_add_box(Vector3(0, -0.5, 0), Vector3(bounds * 2.0 + 6.0, 1.0, bounds * 2.0 + 6.0), floor_color, 0.0, get_floor_tex(), 0.34)
+	# Floor (photo texture when the map has one, else the procedural plating).
+	_add_box(Vector3(0, -0.5, 0), Vector3(bounds * 2.0 + 6.0, 1.0, bounds * 2.0 + 6.0), floor_color, 0.0, get_floor_tex(), 0.34, true, Basis.IDENTITY, _pbr("floor", floor_color, 0.25))
 
 	# Perimeter walls (armour-panel texture).
 	var t := 1.0
@@ -97,6 +128,8 @@ func build(map: Dictionary) -> void:
 		_add_obstacle(b)
 	for b: Dictionary in map.get("details", []):
 		_add_obstacle(b)
+	for pr: Dictionary in map.get("props", []):
+		_add_prop(pr)
 
 	# Coloured light pools that give each map its mood (no shadows: cheap).
 	for p: Vector3 in map.get("lights", []):
@@ -132,8 +165,41 @@ func _bake_navigation(bounds: float) -> void:
 	add_child(region)
 
 
+## A model prop (crate, barrel...) with a simple box collider when it is solid.
+func _add_prop(pr: Dictionary) -> void:
+	var scene := load(pr["scene"]) as PackedScene
+	if scene == null:
+		return
+	var holder: Node3D
+	var box: Vector3 = pr["box"]
+	if box != Vector3.ZERO:
+		var body := StaticBody3D.new()
+		body.collision_layer = 1
+		body.collision_mask = 0
+		var shape := CollisionShape3D.new()
+		var bs := BoxShape3D.new()
+		bs.size = box
+		shape.shape = bs
+		shape.position = Vector3(0.0, box.y * 0.5, 0.0)
+		body.add_child(shape)
+		holder = body
+	else:
+		holder = Node3D.new()
+	holder.position = pr["pos"]
+	holder.rotation.y = float(pr["yaw"])
+	add_child(holder)
+	var model := scene.instantiate() as Node3D
+	model.scale = pr["scale"]
+	holder.add_child(model)
+
+
 func _add_obstacle(b: Dictionary) -> void:
 	var em: float = float(b.get("emission", 0.0))
+	var col: Color = b.get("color", Color(0.3, 0.3, 0.35))
+	var pbr: StandardMaterial3D = null
+	if b.has("mat") and em <= 0.0:
+		var tile := 0.22 if b["mat"] == "wall" else 0.5
+		pbr = _pbr(b["mat"], col, tile)
 	_add_box(
 		b.get("pos", Vector3.ZERO),
 		b.get("size", Vector3.ONE),
@@ -142,15 +208,19 @@ func _add_obstacle(b: Dictionary) -> void:
 		get_wall_tex() if em <= 0.0 else null,
 		0.32,
 		not bool(b.get("deco", false)),
-		b.get("basis", Basis.IDENTITY)
+		b.get("basis", Basis.IDENTITY),
+		pbr
 	)
 
 
-func _add_box(pos: Vector3, size: Vector3, color: Color, emission: float = 0.0, tex: Texture2D = null, tex_scale: float = 0.0, collide: bool = true, rot: Basis = Basis.IDENTITY) -> void:
-	var mat := StandardMaterial3D.new()
-	mat.roughness = 0.85
-	mat.metallic = 0.12
-	if tex != null and tex_scale > 0.0:
+func _add_box(pos: Vector3, size: Vector3, color: Color, emission: float = 0.0, tex: Texture2D = null, tex_scale: float = 0.0, collide: bool = true, rot: Basis = Basis.IDENTITY, override: StandardMaterial3D = null) -> void:
+	var mat := StandardMaterial3D.new() if override == null else override
+	if override == null:
+		mat.roughness = 0.85
+		mat.metallic = 0.12
+	if override != null:
+		pass
+	elif tex != null and tex_scale > 0.0:
 		mat.albedo_texture = tex
 		mat.uv1_triplanar = true
 		mat.uv1_scale = Vector3(tex_scale, tex_scale, tex_scale)

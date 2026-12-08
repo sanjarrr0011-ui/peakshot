@@ -149,6 +149,7 @@ static func _grid_map(grid: Array[String], th: Dictionary) -> Dictionary:
 	var tile: Color = th["tile"]
 	var trim: Color = th["trim"]
 	var conts: Array = th.get("containers", [wood])
+	var props: Array = []
 	var rows := grid.size()
 	for r in rows:
 		var row: String = grid[r]
@@ -164,7 +165,9 @@ static func _grid_map(grid: Array[String], th: Dictionary) -> Dictionary:
 				var w := (c - start) * CELL
 				var h := 7.0 + float((r * 7 + start * 13) % 5)
 				var col: Color = walls[(r * 3 + start) % walls.size()]
-				boxes.append(_block((a.x + b.x) * 0.5, a.z, w, h, CELL, col))
+				var bld := _block((a.x + b.x) * 0.5, a.z, w, h, CELL, col)
+				bld["mat"] = "wall"
+				boxes.append(bld)
 				details.append(_deco(Vector3((a.x + b.x) * 0.5, h + 0.15, a.z), Vector3(w + 0.2, 0.3, CELL + 0.2), trim))
 				if h >= 9.0:
 					details.append(_deco(Vector3((a.x + b.x) * 0.5, h - 1.3, a.z), Vector3(w + 0.06, 0.35, CELL + 0.06), tile, 0.4))
@@ -172,17 +175,23 @@ static func _grid_map(grid: Array[String], th: Dictionary) -> Dictionary:
 			var p := _cc(rows, r, c)
 			match ch:
 				"x":
-					boxes.append(_block(p.x, p.z, 1.6, 1.3, 1.6, wood))
+					props.append(_prop("crate", p, float((r + c) % 4) * 0.2, Vector3(1.6, 1.4, 1.6)))
 				"X":
-					boxes.append(_block(p.x - 0.2, p.z + 0.1, 2.4, 1.3, 2.4, wood))
-					boxes.append(_box(Vector3(p.x + 0.1, 1.85, p.z - 0.1), Vector3(1.6, 1.1, 1.6), wood.darkened(0.15)))
+					props.append(_prop("crate", p + Vector3(-0.2, 0.0, 0.1), 0.0, Vector3(2.4, 1.4, 2.4)))
+					props.append(_prop("crate", p + Vector3(0.1, 1.4, -0.1), 0.35, Vector3(1.6, 1.1, 1.6)))
 				"K":
-					boxes.append(_block(p.x, p.z, 6.0, 2.6, 2.4, conts[(r + c) % conts.size()]))
+					var cont := _block(p.x, p.z, 6.0, 2.6, 2.4, conts[(r + c) % conts.size()])
+					cont["mat"] = "metal"
+					boxes.append(cont)
 					details.append(_deco(Vector3(p.x, 1.3, p.z), Vector3(6.06, 0.08, 2.46), Color(0.1, 0.1, 0.1)))
 				"w":
-					boxes.append(_block(p.x, p.z, 3.2, 2.1, 0.25, wood.lightened(0.1)))
+					var ww := _block(p.x, p.z, 3.2, 2.1, 0.25, wood.lightened(0.1))
+					ww["mat"] = "wood"
+					boxes.append(ww)
 				"v":
-					boxes.append(_block(p.x, p.z, 0.25, 2.1, 3.2, wood.lightened(0.1)))
+					var wv := _block(p.x, p.z, 0.25, 2.1, 3.2, wood.lightened(0.1))
+					wv["mat"] = "wood"
+					boxes.append(wv)
 				"D":
 					var post := (CELL - 2.4) * 0.5
 					boxes.append(_box(Vector3(p.x, 1.75, p.z + 1.2 + post * 0.5), Vector3(0.3, 3.5, post), trim))
@@ -190,7 +199,19 @@ static func _grid_map(grid: Array[String], th: Dictionary) -> Dictionary:
 					boxes.append(_box(Vector3(p.x, 3.1, p.z), Vector3(0.3, 0.8, 2.4), wood))
 					details.append(_deco(Vector3(p.x, 3.55, p.z), Vector3(0.5, 0.12, CELL), tile, 0.5))
 				"a", "b":
-					details.append(_deco(Vector3(p.x, 0.015, p.z), Vector3(CELL, 0.03, CELL), th["site_a"] if ch == "a" else th["site_b"]))
+					var site := _deco(Vector3(p.x, 0.015, p.z), Vector3(CELL, 0.03, CELL), th["site_a"] if ch == "a" else th["site_b"])
+					site["mat"] = "floor"
+					details.append(site)
+			# Clutter against walls: barrels, sandbags, tyres, boxes... Lanes stay >= 2.5 m wide.
+			if (ch == "." or ch == "a" or ch == "b") and (r * 31 + c * 17) % 7 == 0:
+				var wall_dir := _wall_side(grid, r, c)
+				if wall_dir != Vector3.ZERO:
+					var kinds := ["barrel", "sandbags", "tires", "boxes", "gas_tank", "barrel", "pallet", "planks"]
+					var kind: String = kinds[(r * 13 + c * 7) % kinds.size()]
+					var yaw := 0.0 if absf(wall_dir.z) > 0.5 else PI * 0.5
+					var spec: Array = PROP_SPECS[kind]
+					var depth: float = spec[1].z
+					props.append(_prop(kind, p + wall_dir * (CELL * 0.5 - depth * 0.5 - 0.15), yaw, spec[1]))
 			# A lamp over every few open cells, so lanes are lit but not flat.
 			if ch != "#" and (r * 5 + c * 3) % 23 == 0:
 				lights.append(Vector3(p.x, 5.0, p.z))
@@ -204,13 +225,61 @@ static func _grid_map(grid: Array[String], th: Dictionary) -> Dictionary:
 		"lights": lights,
 		"boxes": boxes,
 		"details": details,
+		"props": props,
+		"textures": th.get("textures", {}),
+		"sun": th.get("sun", Color(1.0, 0.93, 0.8)),
+		"sky": th.get("sky", Color(0.28, 0.48, 0.78)),
 	}
+
+
+## Model file + footprint (size used for collision; ZERO = walk-over decoration).
+const PROP_SPECS := {
+	"crate": ["res://assets/models/crate.glb", Vector3(0.82, 0.82, 0.82)],
+	"barrel": ["res://assets/models/barrel.glb", Vector3(1.0, 1.3, 1.0)],
+	"sandbags": ["res://assets/models/sandbags.glb", Vector3(2.8, 1.05, 0.7)],
+	"tires": ["res://assets/models/tires.glb", Vector3(1.4, 0.95, 1.0)],
+	"boxes": ["res://assets/models/boxes.glb", Vector3(1.3, 1.6, 0.9)],
+	"gas_tank": ["res://assets/models/gas_tank.glb", Vector3(1.0, 1.35, 1.0)],
+	"pallet": ["res://assets/models/pallet.glb", Vector3(1.6, 0.2, 1.4)],
+	"planks": ["res://assets/models/planks.glb", Vector3(0.7, 0.15, 1.7)],
+}
+## Native size of each model (from its bounding box) so it can be scaled to `size`.
+const PROP_NATIVE := {
+	"crate": Vector3(0.82, 0.82, 0.82), "barrel": Vector3(1.04, 1.35, 1.03),
+	"sandbags": Vector3(3.16, 1.19, 0.78), "tires": Vector3(1.76, 1.09, 1.14),
+	"boxes": Vector3(1.42, 1.75, 0.99), "gas_tank": Vector3(1.0, 1.39, 1.0),
+	"pallet": Vector3(1.7, 0.19, 1.46), "planks": Vector3(0.72, 0.12, 1.73),
+}
+
+
+## A placed model: scaled so its footprint is `size`, solid unless it is flat clutter.
+static func _prop(kind: String, pos: Vector3, yaw: float, size: Vector3) -> Dictionary:
+	var native: Vector3 = PROP_NATIVE[kind]
+	return {
+		"scene": PROP_SPECS[kind][0],
+		"pos": Vector3(pos.x, pos.y, pos.z),
+		"yaw": yaw,
+		"scale": Vector3(size.x / native.x, size.y / native.y, size.z / native.z),
+		"box": size if size.y > 0.4 else Vector3.ZERO,
+	}
+
+
+## Direction (unit, flat) of a building next to cell (r, c), or ZERO if none.
+static func _wall_side(grid: Array[String], r: int, c: int) -> Vector3:
+	for d: Array in [[-1, 0, Vector3(0, 0, 1)], [1, 0, Vector3(0, 0, -1)], [0, -1, Vector3(-1, 0, 0)], [0, 1, Vector3(1, 0, 0)]]:
+		var rr: int = r + int(d[0])
+		var cc: int = c + int(d[1])
+		if rr >= 0 and rr < grid.size() and cc >= 0 and cc < grid[rr].length() and grid[rr][cc] == "#":
+			return d[2]
+	return Vector3.ZERO
 
 static func _bazaar() -> Dictionary:
 	var m := _grid_map(GRID_BAZAAR, {
 		"walls": [Color(0.62, 0.47, 0.33), Color(0.55, 0.40, 0.28), Color(0.66, 0.52, 0.38)],
 		"trim": Color(0.70, 0.62, 0.50), "tile": Color(0.15, 0.45, 0.62), "wood": Color(0.42, 0.29, 0.17),
 		"floor": Color(0.58, 0.50, 0.40), "accent": Color(1.0, 0.68, 0.38), "site_a": Color(0.75, 0.55, 0.30),
+		"textures": {"wall": "Plaster001", "floor": "PavingStones130", "wood": "Wood099", "metal": "CorrugatedSteel005"},
+		"sun": Color(1.0, 0.90, 0.74), "sky": Color(0.30, 0.52, 0.85),
 		"site_b": Color(0.55, 0.45, 0.35), "containers": [Color(0.55, 0.25, 0.18)], "awning": Color(0.62, 0.20, 0.16),
 	})
 	m["name"] = "Bazaar"
@@ -232,6 +301,8 @@ static func _harbor() -> Dictionary:
 		"walls": [Color(0.42, 0.44, 0.47), Color(0.36, 0.38, 0.41), Color(0.48, 0.45, 0.40)],
 		"trim": Color(0.62, 0.62, 0.60), "tile": Color(0.90, 0.62, 0.12), "wood": Color(0.40, 0.30, 0.20),
 		"floor": Color(0.40, 0.41, 0.42), "accent": Color(0.75, 0.85, 1.0), "site_a": Color(0.55, 0.52, 0.30),
+		"textures": {"wall": "Concrete034", "floor": "Asphalt025C", "wood": "Wood099", "metal": "CorrugatedSteel005"},
+		"sun": Color(0.95, 0.95, 1.0), "sky": Color(0.42, 0.52, 0.66),
 		"site_b": Color(0.45, 0.48, 0.52), "awning": Color(0.20, 0.32, 0.45),
 		"containers": [Color(0.62, 0.18, 0.14), Color(0.14, 0.32, 0.55), Color(0.20, 0.45, 0.25), Color(0.75, 0.55, 0.12)],
 	})

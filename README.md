@@ -31,4 +31,14 @@
 - **Team DM** и **Duel** — без экономики, оружие выбирается в меню закупки бесплатно.
 - Карты: **Bazaar** (глиняный город) и **Harbor** (порт с контейнерами), 120×120 м.
 
-Вся графика и звуки генерируются кодом, внешних ассетов нет.
+## Ассеты и лицензии
+
+Все внешние ассеты распространяются под лицензией **CC0** (общественное достояние).
+
+| Что | Откуда | Папка |
+|---|---|---|
+| Бойцы с анимациями (Character Soldier, Character Enemy) и предметы (ящики, бочки, мешки, шины, коробки, баллоны, поддоны, доски, бак, контейнер) | [Quaternius — Toon Shooter Game Kit](https://quaternius.com/packs/toonshootergamekit.html), файлы с [poly.pizza](https://poly.pizza) | `assets/models/` |
+| Текстуры: Plaster001, PavingStones130, Concrete034, Asphalt025C, Wood099, CorrugatedSteel005 | [ambientCG](https://ambientcg.com) | `assets/textures/` |
+| Звуки выстрелов (AK-47, AR-15, Walther PPQ, 1911, PPSh, Mossberg, Mosin Nagant, Tikka) | [The Free Firearm Sound Library](https://opengameart.org/content/the-free-firearm-sound-library) | `assets/sounds/` |
+
+Оружие от первого лица, эффекты, гранаты и остальные звуки сделаны в коде.

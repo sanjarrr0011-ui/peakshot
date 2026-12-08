@@ -110,75 +110,26 @@ func _rank_color() -> Color:
 	return opponent.get("color", Color(0.95, 0.25, 0.30))
 
 
-## Blocky humanoid duelist. Higher-ranked rivals get a helmet, backpack, bigger
-## pauldrons, a cape and finally a halo, all trimmed in their rank colour.
+const MODEL_ATTACKER := "res://assets/models/enemy.glb"    # Quaternius "Character Enemy" (CC0)
+const MODEL_DEFENDER := "res://assets/models/soldier.glb"  # Quaternius "Character Soldier" (CC0)
+const MODEL_SCALE := 0.92
+const LOOPING_ANIMS := ["Idle", "Idle_Shoot", "Run", "Run_Gun", "Run_Shoot", "Walk", "Walk_Shoot", "Duck"]
+
+var _model: Node3D
+var _anim: AnimationPlayer
+var _model_path := ""
+var _anim_now := ""
+
+
+## Animated soldier: attackers wear the "Enemy" model, defenders the "Soldier" one.
+## The models carry their own rifles; the nameplate shows the team colour.
 func _build_body() -> void:
-	var tier := _tier()
-	var rank_col := _rank_color()
 	var body := Node3D.new()
 	body.name = "Visual"
 	add_child(body)
 	_visual = body
-
-	var dark := StandardMaterial3D.new()
-	dark.albedo_color = Color(0.30, 0.32, 0.37).lerp(rank_col, 0.16)
-	dark.roughness = 0.65
-	dark.metallic = 0.1
-	var plate := StandardMaterial3D.new()
-	plate.albedo_color = Color(0.52, 0.55, 0.62).lerp(rank_col, 0.24)
-	plate.roughness = 0.5
-	plate.metallic = 0.15
-	var accent := StandardMaterial3D.new()
-	accent.albedo_color = rank_col
-	accent.emission_enabled = true
-	accent.emission = rank_col
-	accent.emission_energy_multiplier = 1.5
-
-	var pauldron := 0.22 + 0.02 * float(tier)
-	_part(body, Vector3(0.18, 0.60, 0.22), Vector3(-0.14, 0.30, 0.0), dark)     # legs
-	_part(body, Vector3(0.18, 0.60, 0.22), Vector3(0.14, 0.30, 0.0), dark)
-	_part(body, Vector3(0.20, 0.14, 0.26), Vector3(-0.14, 0.07, -0.02), plate)   # boots
-	_part(body, Vector3(0.20, 0.14, 0.26), Vector3(0.14, 0.07, -0.02), plate)
-	_part(body, Vector3(0.46, 0.20, 0.28), Vector3(0.0, 0.66, 0.0), dark)        # hips
-	_part(body, Vector3(0.54, 0.58, 0.32), Vector3(0.0, 1.05, 0.0), plate)       # torso
-	_part(body, Vector3(0.50, 0.32, 0.05), Vector3(0.0, 1.08, -0.17), accent)    # chest plate
-	_part(body, Vector3(pauldron, pauldron, 0.32), Vector3(-0.36, 1.24, 0.0), plate)  # shoulders
-	_part(body, Vector3(pauldron, pauldron, 0.32), Vector3(0.36, 1.24, 0.0), plate)
-	_part(body, Vector3(0.15, 0.46, 0.18), Vector3(-0.36, 1.0, 0.0), dark)       # arms
-	_part(body, Vector3(0.15, 0.46, 0.18), Vector3(0.36, 1.0, 0.0), dark)
-	_part(body, Vector3(0.14, 0.14, 0.14), Vector3(0.0, 1.40, 0.0), dark)        # neck
-	_part(body, Vector3(0.34, 0.34, 0.34), Vector3(0.0, 1.62, 0.0), dark)        # head
-	_part(body, Vector3(0.30, 0.10, 0.06), Vector3(0.0, 1.64, -0.17), accent)    # visor
-	_part(body, Vector3(0.08, 0.09, 0.42), Vector3(0.36, 0.96, -0.16), dark)     # weapon
-
-	if tier >= 1:
-		_part(body, Vector3(0.40, 0.14, 0.40), Vector3(0.0, 1.80, 0.0), plate)       # helmet cap
-	if tier >= 2:
-		_part(body, Vector3(0.34, 0.42, 0.16), Vector3(0.0, 1.10, 0.24), plate)      # backpack
-	if tier >= 3:
-		_part(body, Vector3(0.06, 0.14, 0.36), Vector3(0.0, 1.92, 0.0), accent)      # helmet crest
-	if tier >= 4:
-		_part(body, Vector3(pauldron + 0.02, 0.04, 0.34), Vector3(-0.36, 1.36, 0.0), accent)  # pauldron trim
-		_part(body, Vector3(pauldron + 0.02, 0.04, 0.34), Vector3(0.36, 1.36, 0.0), accent)
-	if tier >= 5:
-		_part(body, Vector3(0.04, 0.26, 0.04), Vector3(-0.17, 1.98, 0.0), accent)    # antennae
-		_part(body, Vector3(0.04, 0.26, 0.04), Vector3(0.17, 1.98, 0.0), accent)
-	if tier >= 6:
-		_part(body, Vector3(0.48, 0.80, 0.04), Vector3(0.0, 0.95, 0.30), dark)       # cape
-		_part(body, Vector3(0.50, 0.04, 0.05), Vector3(0.0, 1.35, 0.30), accent)
-	if tier >= 7:
-		_part(body, Vector3(0.22, 0.60, 0.04), Vector3(-0.34, 1.05, 0.26), accent)   # glowing wings
-		_part(body, Vector3(0.22, 0.60, 0.04), Vector3(0.34, 1.05, 0.26), accent)
-	if tier >= 8:
-		var halo := MeshInstance3D.new()
-		var ring := TorusMesh.new()
-		ring.inner_radius = 0.20
-		ring.outer_radius = 0.26
-		halo.mesh = ring
-		halo.position = Vector3(0.0, 2.22, 0.0)
-		halo.material_override = accent
-		body.add_child(halo)
-
+	set_side_model(team == 0)
+	weapon_changed.connect(func(_n: String, _a: int, _r: int, _m: bool) -> void: _show_hand_weapon())
 	# Bomb pack on the back (Bomb mode carrier only).
 	_bomb_pack = Node3D.new()
 	_bomb_pack.visible = false
@@ -188,7 +139,85 @@ func _build_body() -> void:
 	red.emission_enabled = true
 	red.emission = Color(1.0, 0.2, 0.1)
 	red.emission_energy_multiplier = 1.2
-	_part(_bomb_pack, Vector3(0.30, 0.26, 0.14), Vector3(0.0, 1.05, 0.34), red)
+	_part(_bomb_pack, Vector3(0.30, 0.26, 0.14), Vector3(0.0, 1.05, 0.30), red)
+
+
+## Swaps the character model for the side this bot plays this round.
+func set_side_model(attacker: bool) -> void:
+	var path := MODEL_ATTACKER if attacker else MODEL_DEFENDER
+	if path == _model_path or _visual == null:
+		return
+	_model_path = path
+	if _model != null:
+		_model.queue_free()
+	var scene := load(path) as PackedScene
+	_model = scene.instantiate() as Node3D
+	_model.scale = Vector3.ONE * MODEL_SCALE
+	_model.rotation.y = PI   # glTF faces +Z, actors face -Z
+	_visual.add_child(_model)
+	_anim = _model.find_child("AnimationPlayer", true, false) as AnimationPlayer
+	if _anim != null:
+		for n: String in LOOPING_ANIMS:
+			var full := _anim_name(n)
+			if _anim.has_animation(full):
+				_anim.get_animation(full).loop_mode = Animation.LOOP_LINEAR
+	_anim_now = ""
+	_show_hand_weapon()
+	_play("Idle")
+
+
+## Which of the model's built-in weapon meshes stands in for each game weapon.
+const HAND_MESH := {
+	W_AWM: "Sniper", W_SCOUT: "Sniper_2", W_GLOCK: "Pistol", W_DEAGLE: "Revolver",
+	W_SMG: "SMG", W_SHOTGUN: "Shotgun", W_RIFLE: "AK", W_CARBINE: "AK", W_KNIFE: "Knife_1",
+}
+const ALL_HAND_MESHES := ["Revolver", "Sniper", "Revolver_Small", "Pistol", "SMG", "GrenadeLauncher",
+	"ShortCannon", "Shotgun", "Sniper_2", "RocketLauncher", "AK", "Shovel", "Knife_2", "Knife_1"]
+
+
+## Shows only the gun the bot is holding (the models carry every gun in the hand).
+func _show_hand_weapon() -> void:
+	if _model == null:
+		return
+	var want: String = HAND_MESH.get(weapon, "")
+	for n: String in ALL_HAND_MESHES:
+		var m := _model.find_child(n, true, false) as Node3D
+		if m != null:
+			m.visible = n == want
+
+
+func _anim_name(n: String) -> String:
+	if _anim != null and _anim.has_animation("CharacterArmature|" + n):
+		return "CharacterArmature|" + n
+	return n
+
+
+func _play(n: String, speed: float = 1.0) -> void:
+	if _anim == null:
+		return
+	var full := _anim_name(n)
+	if not _anim.has_animation(full):
+		full = _anim_name("Run_Gun") if n.begins_with("Walk") or n.begins_with("Run") else _anim_name("Idle")
+	_anim.speed_scale = speed
+	if full != _anim_now:
+		_anim_now = full
+		_anim.play(full, 0.15)
+
+
+## Picks the animation from what the bot is doing (called every frame).
+func _update_anim() -> void:
+	if _anim == null or not alive:
+		return
+	var sp := Vector2(velocity.x, velocity.z).length()
+	var shooting := _since_shot < 0.35
+	if is_crouching:
+		_play("Duck")
+	elif sp > 5.0:
+		_play("Run_Shoot" if shooting else "Run_Gun", clampf(sp / 9.0, 0.7, 1.3))
+	elif sp > 0.8:
+		_play("Walk_Shoot" if shooting else "Walk", clampf(sp / 4.0, 0.6, 1.3))
+	else:
+		_play("Idle_Shoot" if shooting else "Idle")
 
 
 ## Floating tag above the head: "Name" over "Rank  Lv N", in the rank colour.
@@ -329,18 +358,23 @@ func _on_died() -> void:
 		dist = clampf(from.distance_to(hit["position"]) - 1.9, 0.0, dist)
 	var local_push: Vector3 = global_transform.basis.inverse() * push
 	local_push.y = 0.0
-	# Turn the body so its back faces the push, then fall backwards (+X tilt = top goes to +Z).
-	_visual.rotation = Vector3(0.0, atan2(local_push.x, local_push.z), 0.0)
 	var land := local_push.normalized() * dist
 	var dur := 0.28 + dist * 0.06
+	if _anim != null:
+		# Face the shooter so the death animation falls back, away from the shot.
+		if local_push.length() > 0.01:
+			_visual.rotation.y = atan2(local_push.x, local_push.z)
+		_anim_now = ""
+		_play("Death")
+		var tw := _visual.create_tween().set_parallel(true)
+		tw.tween_property(_visual, "position:x", land.x, dur).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+		tw.tween_property(_visual, "position:z", land.z, dur).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+		return
+	_visual.rotation = Vector3(0.0, atan2(local_push.x, local_push.z), 0.0)
 	var tw := _visual.create_tween().set_parallel(true)
 	tw.tween_property(_visual, "rotation:x", PI * 0.5, dur).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	tw.tween_property(_visual, "rotation:z", randf_range(-0.35, 0.35), dur)
 	tw.tween_property(_visual, "position:x", land.x, dur).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
 	tw.tween_property(_visual, "position:z", land.z, dur).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
-	# Small hop up, then land on the floor.
-	tw.tween_property(_visual, "position:y", 0.25 + dist * 0.08, dur * 0.4).set_ease(Tween.EASE_OUT)
-	tw.chain().tween_property(_visual, "position:y", 0.17, dur * 0.6).set_ease(Tween.EASE_IN).set_trans(Tween.TRANS_QUAD)
 
 
 ## Hit flinch: the body jerks away from the bullet.
@@ -368,6 +402,8 @@ func _on_respawn() -> void:
 		_visual.rotation = Vector3.ZERO
 		_visual.position = Vector3.ZERO
 		_visual.scale = Vector3.ONE
+	_anim_now = ""
+	_play("Idle")
 	_target_vis = false
 	_last_known = Vector3.INF
 	_last_known_t = 99.0
@@ -422,9 +458,7 @@ func _think(delta: float) -> void:
 		_move_vec.y = clampf(-local.z, -1.0, 1.0)
 
 	# Crouch visual: squash the body so the model matches the lowered head hitbox.
-	if _visual != null:
-		var sy := 0.66 if is_crouching else 1.0
-		_visual.scale.y = lerpf(_visual.scale.y, sy, clampf(delta * 14.0, 0.0, 1.0))
+	_update_anim()
 
 
 ## Who can I see or hear? Picks the best visible enemy, otherwise remembers sounds.
