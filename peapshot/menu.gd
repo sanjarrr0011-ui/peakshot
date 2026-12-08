@@ -48,6 +48,13 @@ const MODE_DESC := {
 }
 
 var _map_cards: Dictionary = {}
+# --- Online panel ---
+var _net_name: LineEdit
+var _net_ip: LineEdit
+var _net_status: Label
+var _net_lobby: Label
+var _net_side: Button
+var _net_wired := false
 var _diff_buttons: Dictionary = {}
 var _mode_buttons: Dictionary = {}
 var _rival_title: Label
@@ -422,6 +429,8 @@ func _build_play_page() -> void:
 	_rival_rank = _label(page, Vector2(660, 466), Vector2(560, 36), "", 26, TEXT)
 	_rival_odds = _label(page, Vector2(660, 506), Vector2(560, 30), "", 16, TEXT)
 
+	_build_online_panel(page)
+
 	var play := _button(page, Vector2(540, 562), Vector2(700, 66), "PLAY", 34, CYAN, _on_play)
 	play.add_theme_color_override("font_color", Color.WHITE)
 	var pulse := play.create_tween().set_loops()
@@ -659,7 +668,97 @@ func _on_skin_pressed(index: int) -> void:
 
 func _on_play() -> void:
 	_click_sound(true)
+	var net := _net()
+	if net != null and net.is_client:
+		_net_status.text = "Only the host can start the match. Wait for it..."
+		return
 	start_requested.emit(_selected_map)
+
+
+# --- Online -------------------------------------------------------------------
+
+func _net() -> Node:
+	var n := get_parent().get_node_or_null("Net")
+	if n != null and not _net_wired:
+		_net_wired = true
+		n.lobby_changed.connect(_refresh_lobby)
+		n.status.connect(func(t: String) -> void:
+			if _net_status != null:
+				_net_status.text = t)
+	return n
+
+
+## HOST a game (friends join with your IP) or JOIN a friend's game. The host then
+## picks map + mode and presses PLAY for everyone. Bots fill the empty slots.
+func _build_online_panel(page: Control) -> void:
+	var box := _panel(page, Vector2(40, 336), Vector2(470, 326))
+	_label(box, Vector2(16, 8), Vector2(440, 26), "ONLINE  ·  play with friends", 17, CYAN)
+	_label(box, Vector2(16, 42), Vector2(90, 30), "Name", 14, DIM)
+	_net_name = LineEdit.new()
+	_net_name.position = Vector2(110, 40)
+	_net_name.size = Vector2(200, 34)
+	_net_name.text = "Player"
+	_net_name.max_length = 16
+	box.add_child(_net_name)
+	_button(box, Vector2(320, 40), Vector2(134, 34), "HOST", 16, CYAN, _on_host)
+	_label(box, Vector2(16, 86), Vector2(90, 30), "Host IP", 14, DIM)
+	_net_ip = LineEdit.new()
+	_net_ip.position = Vector2(110, 84)
+	_net_ip.size = Vector2(200, 34)
+	_net_ip.placeholder_text = "192.168.1.5"
+	box.add_child(_net_ip)
+	_button(box, Vector2(320, 84), Vector2(134, 34), "JOIN", 16, Color(0.45, 1.0, 0.5), _on_join)
+	_net_side = _button(box, Vector2(16, 128), Vector2(300, 32), "Friends: ENEMY team", 14, Color(1.0, 0.55, 0.4), _on_side)
+	_button(box, Vector2(320, 128), Vector2(134, 32), "LEAVE", 14, Color(0.7, 0.7, 0.75), _on_leave)
+	_net_status = _label(box, Vector2(16, 166), Vector2(440, 50), "Same Wi-Fi: HOST on one computer, JOIN with its IP on the other.", 13, TEXT)
+	_net_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_net_status.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	_net_lobby = _label(box, Vector2(16, 218), Vector2(440, 100), "", 14, DIM)
+	_net_lobby.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_net_lobby.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+
+
+func _on_host() -> void:
+	_click_sound()
+	var net := _net()
+	_net_status.text = net.host_game(_net_name.text.strip_edges())
+	_refresh_lobby()
+
+
+func _on_join() -> void:
+	_click_sound()
+	var ip := _net_ip.text.strip_edges()
+	if ip == "":
+		_net_status.text = "Type the host's IP address first."
+		return
+	_net_status.text = _net().join_game(ip, _net_name.text.strip_edges())
+
+
+func _on_leave() -> void:
+	_click_sound()
+	_net().leave()
+	_net_status.text = "Offline."
+
+
+func _on_side() -> void:
+	_click_sound()
+	var m := get_parent()
+	m.friends_vs_host = not m.friends_vs_host
+	_net_side.text = "Friends: ENEMY team" if m.friends_vs_host else "Friends: MY team"
+
+
+func _refresh_lobby() -> void:
+	var net := _net()
+	if _net_lobby == null or net == null:
+		return
+	if net.lobby.is_empty():
+		_net_lobby.text = ""
+		return
+	var names := []
+	for id: int in net.lobby.keys():
+		names.append(("★ " if id == 1 else "• ") + str(net.lobby[id]))
+	_net_lobby.text = "In the lobby (%d):  %s\n%s" % [names.size(), "   ".join(names),
+		"Pick map + mode, then PLAY." if net.is_host else "Waiting for the host to press PLAY."]
 
 
 func show_main() -> void:

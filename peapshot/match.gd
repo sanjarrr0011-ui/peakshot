@@ -11,6 +11,8 @@ extends Node
 ##              first to 4 rounds wins.
 
 const HudScript := preload("res://peapshot/hud.gd")
+const NetScript := preload("res://peapshot/net.gd")
+const RemoteScript := preload("res://peapshot/remote_actor.gd")
 const MenuScript := preload("res://peapshot/menu.gd")
 
 enum State { MENU, COUNTDOWN, PLAYING, ROUND_OVER, MATCH_OVER }
@@ -117,6 +119,14 @@ var _buy_t := 0.0           # seconds of buy time left (Bomb mode)
 var _loss_streak := [0, 0]  # consecutive round losses per team (loss bonus)
 var _reset_econ := true     # next round starts from $800 pistols (match start / half time)
 
+# --- Online ---
+var net: Node                       # net.gd (child "Net")
+var humans: Array = []              # host: RemoteActor proxies of players on other computers
+var _net_client := false            # this computer joined someone else's match
+var _by_id := {}                    # net_id -> Actor
+var _snap := {}                     # client: latest game state from the host
+var friends_vs_host := true         # lobby option: friends join the other team
+
 
 func _ready() -> void:
 	# The controller, HUD and menus keep running while paused; the 3D world freezes.
@@ -124,6 +134,10 @@ func _ready() -> void:
 	world.process_mode = Node.PROCESS_MODE_PAUSABLE
 	_build_pause_menu()
 	_build_environment()
+	net = NetScript.new()
+	net.name = "Net"
+	net.match_node = self
+	add_child(net)
 	menu.start_requested.connect(_on_start_requested)
 	menu.again_requested.connect(_on_again_requested)
 	menu.menu_requested.connect(_on_menu_requested)
@@ -213,7 +227,7 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()  # no GUI focus hopping on TAB
 			return
 	if event.is_action_pressed("ui_cancel"):
-		if get_tree().paused:
+		if get_tree().paused or _pause_layer.visible:
 			_return_to_menu()
 		else:
 			_pause()
@@ -232,7 +246,7 @@ func _input(event: InputEvent) -> void:
 func _pause() -> void:
 	if player != null and is_instance_valid(player):
 		player.cancel_aim()
-	get_tree().paused = true
+	get_tree().paused = not net.online()   # an online match keeps running for everyone
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	hud.set_mouse_hint(false)
 	_pause_layer.visible = true
@@ -358,6 +372,10 @@ func _notification(what: int) -> void:
 
 func _return_to_menu() -> void:
 	get_tree().paused = false
+	if _net_client:
+		net.leave()   # a client quitting the match leaves the game
+	elif net.is_host:
+		net.event("end", {"sp": score_player, "sb": score_bot})
 	if _pause_layer != null:
 		_pause_layer.visible = false
 	_clear_match()
@@ -370,6 +388,10 @@ func _return_to_menu() -> void:
 
 func _clear_match() -> void:
 	Actor.Fx.clear()
+	humans.clear()
+	_by_id.clear()
+	_snap = {}
+	_net_client = false
 	Actor.Nade.clear_all()
 	for node: Node in [arena, player, _spectate_cam]:
 		if node != null and is_instance_valid(node):
@@ -399,6 +421,8 @@ func _clear_match() -> void:
 func _start_match(map_name: String) -> void:
 	_clear_match()
 	mode = Meta.mode if Meta.MODES.has(Meta.mode) else "Duel"
+	if net.online() and mode == "Duel":
+		mode = "Team DM"   # online games need teams
 	score_player = 0
 	score_bot = 0
 	_fired = 0
@@ -467,8 +491,12 @@ func _start_match(map_name: String) -> void:
 			"level": int(enemy_profiles[0]["level"]),
 		}
 
+	if net.is_host:
+		_host_add_humans()
 	for a: Actor in actors:
 		a.died.connect(_on_actor_died.bind(a))
+	if net.is_host:
+		_host_wire_network()
 
 	_spectate_cam = Camera3D.new()
 	_spectate_cam.fov = 78.0
@@ -482,6 +510,8 @@ func _start_match(map_name: String) -> void:
 	hud.set_mode(mode)
 	menu.hide()
 	hud.visible = true
+	if net.is_host:
+		net.send_start(current_map.get("name", map_name), mode, _roster())
 	_begin_round()
 
 
@@ -548,6 +578,8 @@ func _begin_round() -> void:
 		bb.on_route = false
 		bb.set_side_model(_team_on_side_a(bb.team))
 		bb.set_bomb_carrier(false)
+	for h: RemoteActor in humans:
+		h.set_side_model(_team_on_side_a(h.team))
 	_respawn.clear()
 	_round_kills = 0
 	hud.show_scoreboard(false)
@@ -567,7 +599,7 @@ func _begin_round() -> void:
 	_update_score_hud()
 	_timer = BUY_FREEZE if mode == "Bomb" else COUNTDOWN_TIME
 	state = State.COUNTDOWN
-	hud.show_center(str(ceili(_timer)))
+	_center(str(ceili(_timer)))
 
 
 # --- Main loop --------------------------------------------------------------
@@ -575,6 +607,11 @@ func _begin_round() -> void:
 func _process(delta: float) -> void:
 	if get_tree().paused:
 		return  # round timers, bomb timer and respawns stop while paused
+	if _net_client:
+		_client_process(delta)
+		return
+	if net.is_host and state != State.MENU:
+		net.host_tick(delta)
 	if player != null and is_instance_valid(player) and player.camera != null:
 		hud.set_spread(player.current_spread(), player.camera.fov)
 		_tick_buy(delta)
@@ -582,7 +619,7 @@ func _process(delta: float) -> void:
 	if _fight_banner_t > 0.0:
 		_fight_banner_t -= delta
 		if _fight_banner_t <= 0.0 and state == State.PLAYING:
-			hud.show_center("")
+			_center("")
 
 	match state:
 		State.COUNTDOWN:
@@ -591,10 +628,10 @@ func _process(delta: float) -> void:
 				for act: Actor in actors:
 					act.set_frozen(false)
 				state = State.PLAYING
-				hud.show_center("FIGHT!")
+				_center("FIGHT!")
 				_fight_banner_t = 0.7
 			else:
-				hud.show_center(str(ceili(_timer)))
+				_center(str(ceili(_timer)))
 		State.PLAYING:
 			if mode == "Team DM":
 				_tick_tdm(delta)
@@ -793,6 +830,9 @@ func _on_actor_died(who: Actor) -> void:
 	if mode != "Duel":
 		var good := who.team == 1
 		hud.add_kill(_actor_name(killer), _actor_name(who), who.last_weapon if killer != null else "", who.last_hit_head, good, who == player or killer == player)
+	if net.is_host:
+		net.event("kill", {"k": killer.net_id if killer != null else -1, "v": who.net_id,
+			"w": who.last_weapon if killer != null else "", "h": who.last_hit_head})
 	if who == player:
 		_deaths += 1
 	if killer == player and who != player:
@@ -808,10 +848,10 @@ func _on_actor_died(who: Actor) -> void:
 			_timer = ROUND_OVER_TIME
 			if who == bot:
 				score_player += 1
-				hud.show_center("ROUND WON")
+				_center("ROUND WON")
 			else:
 				score_bot += 1
-				hud.show_center("ROUND LOST")
+				_center("ROUND LOST")
 			for act: Actor in actors:
 				act.set_frozen(true)
 		"Team DM":
@@ -841,13 +881,16 @@ func _tick_tdm(delta: float) -> void:
 	_clock -= delta
 	for a: Actor in _respawn.keys().duplicate():
 		var t: float = float(_respawn[a]) - delta
+		if a is RemoteActor and (a as RemoteActor).net_disconnected:
+			_respawn.erase(a)
+			continue
 		if t <= 0.0:
 			_respawn.erase(a)
 			_respawn_actor(a)
 		else:
 			_respawn[a] = t
 	if not player.alive and _respawn.has(player):
-		hud.show_center("RESPAWN IN %d" % ceili(float(_respawn[player])))
+		_center("RESPAWN IN %d" % ceili(float(_respawn[player])))
 	if _clock <= 0.0:
 		_finish_tdm()
 
@@ -856,7 +899,7 @@ func _finish_tdm() -> void:
 	_match_done = true
 	state = State.ROUND_OVER
 	_timer = ROUND_OVER_TIME + 0.5
-	hud.show_center("VICTORY" if score_player > score_bot else ("DRAW" if score_player == score_bot else "DEFEAT"))
+	_center("VICTORY" if score_player > score_bot else ("DRAW" if score_player == score_bot else "DEFEAT"))
 	for act: Actor in actors:
 		act.set_frozen(true)
 
@@ -870,7 +913,7 @@ func _respawn_actor(a: Actor) -> void:
 	a.spawn_protect = SPAWN_PROTECT
 	if a == player:
 		hud.set_hp(player.hp, Actor.MAX_HP)
-		hud.show_center("")
+		_center("")
 
 
 ## A navmesh point on the ground, far from enemies and out of their sight.
@@ -1149,7 +1192,7 @@ func _plant(c: Actor, site: String) -> void:
 	Sounds.play("plant")
 	hud.set_progress("", -1.0)
 	hud.add_kill(_actor_name(c), "SITE " + site, "PLANTED", false, c.team == 0, c == player)
-	hud.show_center("BOMB PLANTED")
+	_center("BOMB PLANTED")
 	_fight_banner_t = 1.2
 	_assign_t = 0.0
 	_check_elimination()
@@ -1213,7 +1256,7 @@ func _round_end(winner: int, reason: String) -> void:
 		score_bot += 1
 	_round_num += 1
 	var won := winner == 0
-	hud.show_center("ROUND WON" if won else "ROUND LOST")
+	_center("ROUND WON" if won else "ROUND LOST")
 	hud.set_objective(reason)
 	hud.set_progress("", -1.0)
 	Sounds.play("win" if won else "loss")
@@ -1318,6 +1361,382 @@ func _assign_bomb_goals() -> void:
 			b.goal_action = "hold"
 
 
+# --- Online play ---------------------------------------------------------------------
+
+func _center(text: String) -> void:
+	hud.show_center(text)
+	if net != null and net.is_host:
+		net.event("center", {"text": text})
+
+
+## Host: each player in the lobby takes the place of a bot (friends on the other team by
+## default, alternating if there are several).
+func _host_add_humans() -> void:
+	var player_name: String = net.my_name
+	player.display_name = player_name
+	var k := 0
+	for peer: int in net.lobby.keys():
+		if peer == 1:
+			continue
+		var t := 1 if friends_vs_host else 0
+		if k % 2 == 1:
+			t = 1 - t
+		k += 1
+		# Remove one bot of that team to keep the teams 5 v 5.
+		for b: Bot in bots:
+			if b.team == t:
+				bots.erase(b)
+				actors.erase(b)
+				b.queue_free()
+				break
+		var r := BotScene.instantiate()
+		r.set_script(RemoteScript)
+		var ra := r as RemoteActor
+		ra.role = "proxy"
+		ra.peer_id = peer
+		ra.team = t
+		ra.team_colors = true
+		ra.opponent = {"name": str(net.lobby[peer]), "rank": "PLAYER", "level": 1, "rank_index": 0}
+		world.add_child(ra)
+		humans.append(ra)
+		actors.append(ra)
+
+
+func _host_wire_network() -> void:
+	for i in actors.size():
+		var a: Actor = actors[i]
+		a.net_id = i
+		_by_id[i] = a
+		a.fired.connect(_net_on_fired.bind(a))
+		a.threw.connect(_net_on_threw.bind(a))
+		a.respawned.connect(_net_on_respawned.bind(a))
+		a.died.connect(_net_on_died.bind(a))
+		if a is RemoteActor:
+			var ra := a as RemoteActor
+			ra.health_changed.connect(func(hp: int, _m: int) -> void:
+				net.event("hurt", {"hp": hp, "dir": ra.last_hit_dir, "head": ra.last_hit_head}, 0, ra.peer_id))
+
+
+func _roster() -> Array:
+	var out := []
+	for a: Actor in actors:
+		var prof: Dictionary = (a as Bot).opponent if a is Bot else {"name": a.display_name, "rank": "PLAYER", "level": 1, "rank_index": 0}
+		out.append({"id": a.net_id, "team": a.team, "name": a.display_name,
+			"peer": (a as RemoteActor).peer_id if a is RemoteActor else (1 if a == player else 0),
+			"profile": prof})
+	return out
+
+
+func _net_on_fired(origin: Vector3, dirs: Array, w: int, a: Actor) -> void:
+	net.event("shot", {"id": a.net_id, "o": origin, "d": dirs, "w": w}, (a as RemoteActor).peer_id if a is RemoteActor else 0)
+
+
+func _net_on_threw(kind: int, origin: Vector3, vel: Vector3, a: Actor) -> void:
+	net.event("nade", {"id": a.net_id, "k": kind, "o": origin, "v": vel}, (a as RemoteActor).peer_id if a is RemoteActor else 0)
+
+
+func _net_on_respawned(a: Actor) -> void:
+	net.event("respawn", {"id": a.net_id, "pos": a.global_position, "yaw": a.rotation.y,
+		"atk": _team_on_side_a(a.team), "lo": a.loadout_dict(), "w": a.weapon})
+
+
+func _net_on_died(a: Actor) -> void:
+	net.event("died", {"id": a.net_id, "push": a.last_hit_dir, "h": a.last_hit_head, "w": a.last_weapon})
+
+
+func _proxy_for(peer: int) -> RemoteActor:
+	for h: RemoteActor in humans:
+		if h.peer_id == peer:
+			return h
+	return null
+
+
+func net_client_state(peer: int, pos: Vector3, yaw: float, pitch: float, vel: Vector3, crouch: bool, w: int, use: bool) -> void:
+	var p := _proxy_for(peer)
+	if p != null and p.alive:
+		p.net_state(pos, yaw, pitch, vel, crouch, w, use)
+
+
+func net_client_fire(peer: int, origin: Vector3, dirs: Array, w: int) -> void:
+	var p := _proxy_for(peer)
+	if p != null and state == State.PLAYING:
+		p.remote_fire(origin, dirs, w)
+
+
+func net_client_throw(peer: int, kind: int, origin: Vector3, vel: Vector3) -> void:
+	var p := _proxy_for(peer)
+	if p != null and state == State.PLAYING:
+		p.remote_throw(kind, origin, vel)
+
+
+func net_client_buy(peer: int, item: String) -> void:
+	var p := _proxy_for(peer)
+	if p == null or not p.alive or (mode == "Bomb" and _buy_t <= 0.0):
+		return
+	if p.buy(item, mode != "Bomb"):
+		net.event("loadout", {"lo": p.loadout_dict(), "w": p.weapon}, 0, peer)
+
+
+func net_peer_left(peer: int) -> void:
+	var p := _proxy_for(peer)
+	if p == null:
+		return
+	p.net_disconnected = true
+	if p.alive and state != State.MENU:
+		p.take_damage(999, false, p.global_position, null)
+	p.visible = false
+
+
+## Host -> clients, 20 times a second: every body and the round state.
+func net_snapshot() -> Dictionary:
+	var bodies := []
+	for a: Actor in actors:
+		var flags := (1 if a.alive else 0) | (2 if a.is_crouching else 0) | (4 if a.frozen else 0) \
+			| (8 if a.busy else 0)
+		var pitch := 0.0
+		if a.camera != null:
+			pitch = a.camera.rotation.x
+		bodies.append([a.net_id, a.global_position, a.rotation.y, pitch, a.velocity, flags, a.weapon, a.hp, a.money])
+	return {
+		"b": bodies, "st": state, "sp": score_player, "sb": score_bot, "rn": _round_num, "clk": _clock,
+		"bs": _bomb_state, "bp": _bomb_pos, "bsite": _bomb_site, "bt": _bomb_timer,
+		"car": _bomb_carrier.net_id if _bomb_carrier != null else -1, "pt": _plant_t,
+		"def": _defuser.net_id if _defuser != null else -1, "dt": _defuse_t,
+		"atk": _attack_team() if mode == "Bomb" else 0, "buy": _buy_t, "mode": mode,
+	}
+
+
+# --- Client side ------------------------------------------------------------------------
+
+## Client: build the same match the host started and wait for its snapshots.
+func net_client_start(map_name: String, mode_name: String, roster: Array, my_peer: int) -> void:
+	_clear_match()
+	_net_client = true
+	mode = mode_name
+	score_player = 0
+	score_bot = 0
+	_round_num = 0
+	Actor.Fx.splat_texture()
+	current_map = MapData.get_map(map_name)
+	arena = Arena.new()
+	world.add_child(arena)
+	arena.build(current_map)
+	if _sun != null:
+		_sun.light_color = current_map.get("sun", Color(1.0, 0.93, 0.80))
+	if _sky_mat != null:
+		_sky_mat.sky_top_color = current_map.get("sky", Color(0.28, 0.48, 0.78))
+	hud.set_radar_map(current_map)
+	for r: Dictionary in roster:
+		var a: Actor
+		if int(r["peer"]) == my_peer:
+			player = PlayerScene.instantiate() as PeakPlayer
+			player.team = int(r["team"])
+			player.cosmetic = true
+			world.add_child(player)
+			player.display_name = str(r["name"])
+			player.health_changed.connect(hud.set_hp)
+			player.weapon_changed.connect(hud.set_weapon)
+			player.zoom_changed.connect(hud.set_zoom)
+			player.grenades_changed.connect(hud.set_grenades)
+			player.shot.connect(_on_player_shot)
+			player.fired.connect(func(o: Vector3, d: Array, w: int) -> void: net.c_fire.rpc_id(1, o, d, w))
+			player.threw.connect(func(k: int, o: Vector3, v: Vector3) -> void: net.c_throw.rpc_id(1, k, o, v))
+			a = player
+		else:
+			var b := BotScene.instantiate()
+			b.set_script(RemoteScript)
+			var ra := b as RemoteActor
+			ra.role = "puppet"
+			ra.cosmetic = true
+			ra.team = int(r["team"])
+			ra.team_colors = true
+			ra.opponent = r["profile"]
+			world.add_child(ra)
+			ra.display_name = str(r["name"])
+			a = ra
+		a.net_id = int(r["id"])
+		a.eco_mode = mode == "Bomb"
+		_by_id[a.net_id] = a
+		actors.append(a)
+	if not hud.buy_pressed.is_connected(_on_buy_pressed):
+		hud.buy_pressed.connect(_on_buy_pressed)
+	_spectate_cam = Camera3D.new()
+	_spectate_cam.fov = 78.0
+	world.add_child(_spectate_cam)
+	if mode == "Bomb":
+		_build_bomb_props()
+	hud.set_mode(mode)
+	menu.hide()
+	hud.visible = true
+	state = State.COUNTDOWN
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func net_apply_snapshot(data: Dictionary) -> void:
+	if not _net_client or player == null:
+		return
+	_snap = data
+	state = int(data["st"])
+	score_player = int(data["sp"])
+	score_bot = int(data["sb"])
+	_round_num = int(data["rn"])
+	_clock = float(data["clk"])
+	_buy_t = float(data["buy"])
+	_bomb_state = str(data["bs"])
+	_bomb_pos = data["bp"]
+	_bomb_site = str(data["bsite"])
+	_bomb_timer = float(data["bt"])
+	for e: Array in data["b"]:
+		var a: Actor = _by_id.get(int(e[0]))
+		if a == null:
+			continue
+		var flags: int = e[5]
+		if a == player:
+			if player.frozen != bool(flags & 4):
+				player.set_frozen(bool(flags & 4))
+			player.busy = bool(flags & 8)
+			player.money = int(e[8])
+			if player.alive and int(e[7]) != player.hp and int(e[7]) > 0:
+				player.hp = int(e[7])
+				player.health_changed.emit(player.hp, Actor.MAX_HP)
+		else:
+			var ra := a as RemoteActor
+			ra.net_state(e[1], e[2], e[3], e[4], bool(flags & 2), int(e[6]), false)
+			ra.hp = int(e[7])
+			ra.frozen = bool(flags & 4)
+			ra.set_bomb_carrier(int(data["car"]) == ra.net_id and _bomb_state == "carried")
+
+
+func net_on_event(kind: String, d: Dictionary) -> void:
+	if not _net_client:
+		if kind == "end" and state == State.MENU:
+			return
+		return
+	var a: Actor = _by_id.get(int(d.get("id", -99)))
+	match kind:
+		"shot":
+			if a != null and a != player:
+				(a as RemoteActor).cosmetic_fire(d["o"], d["d"], int(d["w"]))
+		"nade":
+			if a != null and a != player:
+				Actor.Nade.throw(world, a, int(d["k"]), d["o"], d["v"], true)
+		"respawn":
+			if a != null:
+				a.reset_actor(d["pos"], float(d["yaw"]))
+				if a == player:
+					player.apply_loadout(d["lo"], int(d["w"]))
+					hud.set_hp(player.hp, Actor.MAX_HP)
+					_stop_spectating()
+				else:
+					(a as RemoteActor).set_side_model(bool(d["atk"]))
+		"died":
+			if a != null and a.alive:
+				a.last_hit_dir = d["push"]
+				a.last_hit_head = bool(d["h"])
+				a.last_weapon = str(d["w"])
+				a.hp = 0
+				a.health_changed.emit(0, Actor.MAX_HP)
+				a._die()
+		"hurt":
+			if player != null and player.alive:
+				player.hp = int(d["hp"])
+				player.health_changed.emit(player.hp, Actor.MAX_HP)
+				player.last_hit_dir = d["dir"]
+				if player.hp > 0:
+					player._on_damaged(bool(d["head"]), player.global_position - (d["dir"] as Vector3) * 5.0)
+		"loadout":
+			player.apply_loadout(d["lo"], int(d["w"]))
+		"center":
+			var t: String = d["text"]
+			if player != null and player.team == 1:
+				# The host's words are from team BLUE's side.
+				t = {"ROUND WON": "ROUND LOST", "ROUND LOST": "ROUND WON", "VICTORY": "DEFEAT", "DEFEAT": "VICTORY"}.get(t, t)
+			hud.show_center(t)
+		"kill":
+			var killer: Actor = _by_id.get(int(d["k"]))
+			var victim: Actor = _by_id.get(int(d["v"]))
+			if victim != null:
+				hud.add_kill(_name_for(killer), _name_for(victim), str(d["w"]), bool(d["h"]),
+					victim.team != player.team, killer == player or victim == player)
+		"end":
+			var mine := int(d["sp"]) if player.team == 0 else int(d["sb"])
+			var theirs := int(d["sb"]) if player.team == 0 else int(d["sp"])
+			hud.show_center("VICTORY" if mine > theirs else ("DRAW" if mine == theirs else "DEFEAT"))
+			get_tree().create_timer(4.0).timeout.connect(func() -> void:
+				if _net_client:
+					_clear_match_keep_net())
+
+
+func _name_for(a: Actor) -> String:
+	if a == null:
+		return "BOMB"
+	return "You" if a == player else a.display_name
+
+
+func _clear_match_keep_net() -> void:
+	_clear_match()
+	state = State.MENU
+	hud.visible = false
+	menu.show_main()
+
+
+func net_host_left() -> void:
+	if _net_client or state != State.MENU:
+		_clear_match()
+		state = State.MENU
+		hud.visible = false
+		get_tree().paused = false
+		menu.show_main()
+
+
+## Client frame: send our state, keep the HUD in step with the host's snapshot.
+func _client_process(delta: float) -> void:
+	if player == null or not is_instance_valid(player):
+		return
+	net.client_tick(delta, player)
+	hud.set_spread(player.current_spread(), player.camera.fov if player.camera != null else 78.0)
+	_tick_buy(delta)
+	if _snap.is_empty():
+		return
+	# Score line and alive counters.
+	hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
+	var atk := int(_snap["atk"])
+	if mode == "Bomb":
+		var side := "ATTACK" if atk == player.team else "DEFEND"
+		if _bomb_state == "planted":
+			hud.set_sub_text("%s   ·   BOMB PLANTED ON %s   ·   %s" % [side, _bomb_site, _fmt_time(_bomb_timer)], RED)
+		else:
+			hud.set_sub_text("%s   ·   ROUND %d   ·   %s" % [side, _round_num + 1, _fmt_time(_clock)])
+	else:
+		hud.set_sub_text("FIRST TO %d   ·   %s" % [TDM_KILLS, _fmt_time(_clock)])
+	hud.set_alive(_alive(0), _team_count(0), _alive(1), _team_count(1))
+	# Bomb: where it is, our own plant / defuse hints and progress.
+	if mode == "Bomb":
+		if _bomb_node != null:
+			_bomb_node.visible = _bomb_state == "dropped" or _bomb_state == "planted"
+			_bomb_node.global_position = _bomb_pos
+		if _bomb_state == "planted":
+			_tick_bomb_visuals(delta)
+		var hint := ""
+		var me := player.net_id
+		if player.alive and _bomb_state == "carried" and int(_snap["car"]) == me:
+			var site := _site_at(player.global_position)
+			hint = "HOLD [E] TO PLANT ON %s" % site if site != "" else "YOU HAVE THE BOMB  ·  PLANT IT ON A OR B"
+		elif player.alive and _bomb_state == "planted" and atk != player.team:
+			hint = "HOLD [E] TO DEFUSE" if player.global_position.distance_to(_bomb_pos) < DEFUSE_RADIUS else "THE BOMB IS PLANTED ON %s  ·  DEFUSE IT" % _bomb_site
+		if int(_snap["car"]) == me and float(_snap["pt"]) > 0.0:
+			hud.set_progress("PLANTING THE BOMB", float(_snap["pt"]) / PLANT_TIME)
+		elif int(_snap["def"]) == me:
+			hud.set_progress("DEFUSING", float(_snap["dt"]) / DEFUSE_TIME)
+		else:
+			hud.set_progress("", -1.0)
+		if player.alive:
+			hud.set_objective(hint)
+	_update_radar(delta)
+	_update_spectator(delta)
+	hud.set_mouse_hint(Input.mouse_mode != Input.MOUSE_MODE_CAPTURED and not hud.is_buy_open() and not _pause_layer.visible)
+
+
 # --- Buying ----------------------------------------------------------------------
 
 func _kill_reward(weapon_label: String) -> int:
@@ -1348,6 +1767,9 @@ func toggle_buy_menu() -> void:
 
 func _on_buy_pressed(item: String) -> void:
 	if not can_buy_now():
+		return
+	if _net_client:
+		net.c_buy.rpc_id(1, item)
 		return
 	if player.buy(item, mode != "Bomb"):
 		Sounds.play("reload", 0.1, -6.0)
@@ -1423,8 +1845,8 @@ func _update_spectator(delta: float) -> void:
 		return
 	if _spectating == null or not _spectating.alive:
 		_spectating = null
-		for b: Bot in bots:
-			if b.team == 0 and b.alive:
+		for b: Actor in actors:
+			if b != player and b.team == player.team and b.alive:
 				_spectating = b
 				break
 		if _spectating == null:
@@ -1438,7 +1860,7 @@ func _update_spectator(delta: float) -> void:
 	_spectate_cam.global_position = _spectate_cam.global_position.lerp(want, clampf(delta * 8.0, 0.0, 1.0))
 	_spectate_cam.look_at(s.global_position + Vector3.UP * 1.5 + fwd * 6.0, Vector3.UP)
 	if state == State.PLAYING and _fight_banner_t <= 0.0:
-		hud.show_center("")
+		_center("")
 		hud.set_objective("SPECTATING  %s" % s.display_name.to_upper())
 
 
@@ -1451,6 +1873,8 @@ func _stop_spectating() -> void:
 # --- End of match -------------------------------------------------------------
 
 func _end_match() -> void:
+	if net.is_host:
+		net.event("end", {"sp": score_player, "sb": score_bot})
 	state = State.MATCH_OVER
 	_stop_spectating()
 	var won: bool = score_player > score_bot
@@ -1470,5 +1894,5 @@ func _end_match() -> void:
 	result["accuracy"] = 0.0 if _fired == 0 else float(_hit) / float(_fired) * 100.0
 	result["headshots"] = _headshots
 	hud.visible = false
-	hud.show_center("")
+	_center("")
 	menu.show_results(result)

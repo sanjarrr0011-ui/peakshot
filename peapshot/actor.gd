@@ -10,6 +10,10 @@ signal weapon_changed(weapon_name: String, ammo: int, reserve: int, is_melee: bo
 signal shot(hit: bool, headshot: bool, killed: bool)
 signal zoom_changed(level: int)
 signal grenades_changed(he: int, flash: int, smoke: int)
+# --- Online play ---
+signal fired(origin: Vector3, dirs: Array, weapon_id: int)    # every gun shot (for the network)
+signal threw(kind: int, origin: Vector3, vel: Vector3)        # every grenade throw
+signal respawned                                             # after reset_actor()
 
 const Stats := preload("res://peapshot/weapon_stats.gd")
 const Fx := preload("res://peapshot/fx.gd")
@@ -183,6 +187,8 @@ var _self_rids: Array[RID] = []
 var _mag := {}
 var _reserve := {}
 var nades: Array[int] = [1, 2, 1]
+var net_id := -1            # index shared by host and clients
+var cosmetic := false       # client copy: shots/grenades draw effects but never deal damage
 var nade_sel := 0
 var money := START_MONEY
 var eco_mode := false       # Bomb mode: spawn with knife + pistol and buy the rest
@@ -344,6 +350,33 @@ func buy(item: String, free: bool = false) -> bool:
 	grenades_changed.emit(nades[0], nades[1], nades[2])
 	_emit_weapon()
 	return true
+
+
+## Network: everything the player owns, to rebuild it on the other side.
+func loadout_dict() -> Dictionary:
+	return {"weapons": _mag.keys().filter(func(w: int) -> bool: return w != W_KNIFE),
+		"nades": nades.duplicate(), "money": money}
+
+
+func apply_loadout(d: Dictionary, equip_w: int = -1) -> void:
+	_commit_ammo()
+	var keep := _mag.duplicate()
+	var keep_r := _reserve.duplicate()
+	_mag = {W_KNIFE: -1}
+	_reserve = {W_KNIFE: -1}
+	for w: int in d.get("weapons", []):
+		_mag[w] = keep.get(w, DEFAULT_MAG[w])
+		_reserve[w] = keep_r.get(w, DEFAULT_RESERVE[w])
+	nades.assign(d.get("nades", [0, 0, 0]))
+	money = int(d.get("money", money))
+	if equip_w >= 0 and owns(equip_w):
+		weapon = equip_w
+	elif not owns(weapon) or (weapon == W_NADE and not has_nades()):
+		weapon = best_weapon()
+	reloading = false
+	_sync_ammo()
+	grenades_changed.emit(nades[0], nades[1], nades[2])
+	_emit_weapon()
 
 
 func add_money(amount: int) -> void:
@@ -797,8 +830,10 @@ func _shoot(s: Dictionary) -> void:
 	var any_hit := false
 	var any_head := false
 	var any_kill := false
+	var dirs: Array = []
 	for i in int(s["pellets"]):
 		var dir := _cone(base_dir, inacc)
+		dirs.append(dir)
 		var info := _fire_bullet(origin, dir, shot_range, s, i == 0)
 		any_hit = any_hit or bool(info["hit"])
 		any_head = any_head or bool(info["head"])
@@ -808,6 +843,7 @@ func _shoot(s: Dictionary) -> void:
 	if parent3d != null and weapon != W_SHOTGUN:
 		Fx.shell(parent3d, _shell_origin(origin, base_dir), _shell_dir(base_dir), weapon == W_AWM or weapon == W_SCOUT)
 	shot.emit(any_hit, any_head, any_kill)
+	fired.emit(origin, dirs, weapon)
 
 	# The bullet has left: now the gun kicks and gets less accurate.
 	_punch += Stats.kick(weapon, _burst_idx)
@@ -996,7 +1032,8 @@ func _resolve_hit(res: Dictionary, s: Dictionary, origin: Vector3, dmg_mult: flo
 		var victim := target as Actor
 		var dmg := maxi(int(round(_damage_for(s, victim, hit_pos, origin, is_head) * dmg_mult)), 1)
 		var was_alive := victim.alive
-		victim.take_damage(dmg, is_head, global_position, self)
+		if not cosmetic:
+			victim.take_damage(dmg, is_head, global_position, self)
 		var dir := (hit_pos - origin).normalized()
 		var parent := get_parent() as Node3D
 		if parent != null and was_alive:
@@ -1174,6 +1211,7 @@ func reset_actor(pos: Vector3, yaw: float) -> void:
 		_head.position.y = _head_base_y
 	_on_respawn()
 	_emit_weapon()
+	respawned.emit()
 
 
 func set_frozen(value: bool) -> void:
@@ -1211,7 +1249,8 @@ func throw_grenade(kind: int, target: Vector3, lob: bool) -> bool:
 		vel = Nade.lob_velocity(origin, target)
 	else:
 		vel = (dir + Vector3.UP * 0.12).normalized() * Nade.THROW_SPEED + Vector3(velocity.x, 0.0, velocity.z) * 0.7
-	Nade.throw(parent, self, kind, origin, vel)
+	Nade.throw(parent, self, kind, origin, vel, cosmetic)
+	threw.emit(kind, origin, vel)
 	nades[kind] -= 1
 	_throw_cd = 0.9
 	_fire_cd = maxf(_fire_cd, 0.35)

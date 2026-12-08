@@ -23,13 +23,15 @@ static var _live: Array[Node] = []
 
 var kind := HE
 var thrower: Node3D
+var cosmetic := false   # client copy: looks and sounds the same, deals no damage
 var _t := 0.0
 var _popped := false
 
 
-static func throw(parent: Node3D, who: Node3D, k: int, origin: Vector3, vel: Vector3) -> void:
+static func throw(parent: Node3D, who: Node3D, k: int, origin: Vector3, vel: Vector3, is_cosmetic: bool = false) -> void:
 	var g := (load("res://peapshot/grenades.gd") as GDScript).new() as RigidBody3D
 	g.set("kind", k)
+	g.set("cosmetic", is_cosmetic)
 	g.set("thrower", who)
 	parent.add_child(g)
 	g.global_position = origin
@@ -158,7 +160,7 @@ func _explode_he() -> void:
 			continue
 		var chest := a.global_position + Vector3.UP * 1.0
 		var d := pos.distance_to(chest)
-		if d < HE_RADIUS and _los(pos, chest):
+		if not cosmetic and d < HE_RADIUS and _los(pos, chest):
 			var dmg := HE_MAX_DAMAGE * pow(1.0 - d / HE_RADIUS, 1.3)
 			if dmg >= 1.0:
 				a.call("take_damage", int(round(dmg)), false, pos, thrower, "HE")
