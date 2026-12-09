@@ -185,7 +185,7 @@ func _build_environment() -> void:
 		# Browser / iPad: no glow, and render 3D at 80 % resolution (the HUD stays sharp).
 		environment.glow_enabled = false
 		environment.ssao_enabled = false
-		get_viewport().scaling_3d_scale = 0.8
+		get_viewport().scaling_3d_scale = 0.7
 	var env_node := WorldEnvironment.new()
 	env_node.environment = environment
 	world.add_child(env_node)
@@ -196,9 +196,8 @@ func _build_environment() -> void:
 	sun.rotation_degrees = Vector3(-48.0, -35.0, 0.0)
 	sun.light_energy = 1.4
 	sun.light_color = Color(1.0, 0.93, 0.80)
-	sun.shadow_enabled = true
-	if OS.has_feature("web"):
-		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
+	# Browser / iPad: no real-time shadows (they draw the whole map twice).
+	sun.shadow_enabled = not OS.has_feature("web")
 	sun.directional_shadow_max_distance = 60.0 if OS.has_feature("web") else 110.0
 	sun.shadow_bias = 0.05
 	sun.shadow_normal_bias = 1.5

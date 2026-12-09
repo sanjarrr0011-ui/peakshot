@@ -938,6 +938,15 @@ func _spawn_muzzle_flash(origin: Vector3, dir: Vector3) -> void:
 	var parent := get_parent()
 	if parent == null:
 		return
+	if OS.has_feature("web"):
+		# Browser: no flash light (creating lights stalls WebGL); keep the sprite.
+		if parent is Node3D and weapon != W_KNIFE:
+			var right0 := dir.cross(Vector3.UP).normalized()
+			var muzzle0 := origin + dir * 0.7
+			if camera != null:
+				muzzle0 = origin + dir * 0.95 + right0 * 0.17 - camera.global_transform.basis.y * 0.13
+			Fx.muzzle_flash(parent as Node3D, muzzle0, dir, 0.3)
+		return
 	var flash := OmniLight3D.new()
 	flash.light_color = Color(1.0, 0.88, 0.55)
 	flash.light_energy = 3.5

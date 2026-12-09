@@ -127,6 +127,9 @@ func build(map: Dictionary) -> void:
 	for b: Dictionary in map.get("boxes", []):
 		_add_obstacle(b)
 	for b: Dictionary in map.get("details", []):
+		# Browser: keep the site floors, skip roof trims and tile bands (fewer draw calls).
+		if OS.has_feature("web") and not b.has("mat"):
+			continue
 		_add_obstacle(b)
 	for pr: Dictionary in map.get("props", []):
 		_add_prop(pr)

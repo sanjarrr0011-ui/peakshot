@@ -436,6 +436,21 @@ func _input(event: InputEvent) -> void:
 			KEY_V: _throw_req = Nade.SMOKE
 
 
+## Touch look is applied every rendered frame (not in the physics step), so the
+## view follows the finger smoothly even when the frame rate is uneven.
+func _process(_delta: float) -> void:
+	var tc := Touch.active()
+	if tc == null or camera == null or not alive:
+		return
+	var l: Vector2 = tc.take_look()
+	if l == Vector2.ZERO:
+		return
+	var sens := mouse_sensitivity * float(Meta.sensitivity) * zoom_sensitivity_scale()
+	rotation.y -= l.x * sens
+	_pitch = clampf(_pitch - l.y * sens, -1.5, 1.5)
+	camera.rotation.x = clampf(_pitch + _punch.x * view_frac() + _cam_flinch, -1.55, 1.55)
+
+
 func _slots() -> Array[int]:
 	var out: Array[int] = []
 	for w: int in [primary(), secondary(), W_KNIFE, W_NADE]:
@@ -463,6 +478,8 @@ func _physics_process(delta: float) -> void:
 		if tc.just("slot2"): equip(secondary())
 		if tc.just("slot3"): equip(W_KNIFE)
 		if tc.just("slot4"): equip(W_NADE)
+		if tc.just("weapon"): _cycle_slot(1)
+		if tc.just("nade"): equip(W_NADE)
 		if tc.just("buy"): _toggle_buy()
 		if tc.just("reload") and can_reload(): start_reload()
 	if tc != null and tc.just("pause"):
@@ -476,9 +493,6 @@ func _physics_process(delta: float) -> void:
 
 
 func _update_aim(delta: float) -> void:
-	var tc := Touch.active()
-	if tc != null:
-		_mouse_rel += tc.take_look()
 	var sens := mouse_sensitivity * float(Meta.sensitivity) * zoom_sensitivity_scale()
 	rotation.y -= _mouse_rel.x * sens
 	_pitch = clampf(_pitch - _mouse_rel.y * sens, -1.5, 1.5)
@@ -497,7 +511,7 @@ func _update_aim(delta: float) -> void:
 		camera.rotation.y = _punch.y * vf
 		# Screen shake from your own shots and from getting hit.
 		_shake = maxf(_shake - delta * 4.0, 0.0)
-		var amp := _shake * _shake
+		var amp := _shake * _shake * (0.3 if Touch.active() != null else 1.0)
 		camera.h_offset = randf_range(-1.0, 1.0) * amp * 0.03
 		camera.v_offset = randf_range(-1.0, 1.0) * amp * 0.03
 		camera.rotation.z = randf_range(-1.0, 1.0) * amp * 0.02 if alive else camera.rotation.z

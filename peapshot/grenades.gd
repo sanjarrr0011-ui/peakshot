@@ -174,6 +174,9 @@ func _explode_he() -> void:
 
 
 func _he_fx(parent: Node3D, pos: Vector3) -> void:
+	if OS.has_feature("web"):
+		_he_particles(parent, pos)
+		return
 	var light := OmniLight3D.new()
 	light.light_color = Color(1.0, 0.6, 0.25)
 	light.light_energy = 9.0
@@ -183,6 +186,10 @@ func _he_fx(parent: Node3D, pos: Vector3) -> void:
 	var lt := light.create_tween()
 	lt.tween_property(light, "light_energy", 0.0, 0.35)
 	lt.tween_callback(light.queue_free)
+	_he_particles(parent, pos)
+
+
+func _he_particles(parent: Node3D, pos: Vector3) -> void:
 	# Fireball, then dark smoke rolling up, then debris.
 	_burst(parent, pos, 26, 0.45, Color(1.0, 0.75, 0.3), Color(0.9, 0.25, 0.05), 6.0, 11.0, 0.35, -2.0, true)
 	_burst(parent, pos, 22, 1.8, Color(0.22, 0.2, 0.18, 0.8), Color(0.35, 0.33, 0.3, 0.0), 1.5, 4.0, 0.7, 1.2, false)
@@ -261,7 +268,9 @@ func _pop_flash() -> void:
 	if has_node("/root/Sounds"):
 		Sounds.play_at("flashbang", pos, 0.05, -2.0)
 	var parent := get_parent() as Node3D
-	if parent != null:
+	if parent != null and OS.has_feature("web"):
+		_burst(parent, pos, 14, 0.3, Color(1, 1, 0.9), Color(1, 1, 1, 0.0), 4.0, 9.0, 0.05, 0.0, true)
+	elif parent != null:
 		var light := OmniLight3D.new()
 		light.light_color = Color(1.0, 1.0, 0.95)
 		light.light_energy = 16.0
