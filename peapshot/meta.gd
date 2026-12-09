@@ -60,7 +60,7 @@ func apply_settings() -> void:
 var mode: String = "Duel"
 
 const DIFFICULTIES: Array[String] = ["Rookie", "Normal", "Hard", "Insane"]
-const MODES: Array[String] = ["Duel", "Team DM", "Bomb"]
+const MODES: Array[String] = ["Duel", "Team DM", "Bomb", "Deathmatch"]
 
 ## How far above/below the player's Elo the matched opponent sits for each difficulty.
 const DIFF_OFFSET := {"Rookie": -450, "Normal": -50, "Hard": 250, "Insane": 500}

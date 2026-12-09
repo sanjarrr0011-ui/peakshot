@@ -14,6 +14,7 @@ signal grenades_changed(he: int, flash: int, smoke: int)
 signal fired(origin: Vector3, dirs: Array, weapon_id: int)    # every gun shot (for the network)
 signal threw(kind: int, origin: Vector3, vel: Vector3)        # every grenade throw
 signal respawned                                             # after reset_actor()
+signal damaged(amount: int, attacker: Actor, is_head: bool)  # real health lost (after armour)
 
 const Stats := preload("res://peapshot/weapon_stats.gd")
 const Fx := preload("res://peapshot/fx.gd")
@@ -559,7 +560,7 @@ func _move(delta: float) -> void:
 			_step_timer -= delta * (horiz_speed / BASE_SPEED)
 			if _step_timer <= 0.0:
 				_step_timer = 0.36
-				_snd("footstep", 0.08, -10.0)
+				_snd("footstep", 0.08, -10.0 if camera != null else -3.0)
 	else:
 		velocity.y -= GRAVITY * delta
 		_accelerate(wish, AIR_WISH_CAP, AIR_ACCEL, delta)
@@ -1089,8 +1090,14 @@ func _resolve_hit(res: Dictionary, s: Dictionary, origin: Vector3, dmg_mult: flo
 		var victim := target as Actor
 		var dmg := maxi(int(round(_damage_for(s, victim, hit_pos, origin, is_head) * dmg_mult)), 1)
 		var was_alive := victim.alive
+		var helmet_hit := is_head and victim.helmet and victim.armor > 0
 		if not cosmetic:
 			victim.take_damage(dmg, is_head, global_position, self)
+			# Leg shots slow you right down; headshots on a helmet ring out.
+			if hit_pos.y - victim.global_position.y < 0.65:
+				victim._tag_t = maxf(victim._tag_t, 0.8)
+		if helmet_hit and has_node("/root/Sounds"):
+			Sounds.play_at("helmet", hit_pos, 0.08, 2.0)
 		var dir := (hit_pos - origin).normalized()
 		var parent := get_parent() as Node3D
 		if parent != null and was_alive:
@@ -1210,7 +1217,9 @@ func take_damage(amount: int, is_head: bool, from_pos: Vector3, attacker: Actor 
 	var shove := clampf(float(amount) * 0.045, 0.4, 4.5)
 	velocity.x += last_hit_dir.x * shove
 	velocity.z += last_hit_dir.z * shove
+	var lost := mini(amount, hp)
 	hp = maxi(hp - amount, 0)
+	damaged.emit(lost, attacker, is_head)
 	health_changed.emit(hp, MAX_HP)
 	_on_damaged(is_head, from_pos)
 	if hp <= 0:

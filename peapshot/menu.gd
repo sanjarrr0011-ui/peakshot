@@ -35,16 +35,18 @@ var _chip: Control
 var _chip_name: Label
 var _chip_rank: Label
 
-const MODE_LABELS := {"Duel": "DUEL", "Team DM": "TEAM DM", "Bomb": "BOMB"}
+const MODE_LABELS := {"Duel": "DUEL", "Team DM": "TEAM DM", "Bomb": "BOMB", "Deathmatch": "WARMUP"}
 const MODE_COLORS := {
 	"Duel": Color(0.30, 0.90, 1.00),
 	"Team DM": Color(0.55, 0.65, 1.00),
 	"Bomb": Color(1.00, 0.60, 0.20),
+	"Deathmatch": Color(0.95, 0.40, 0.80),
 }
 const MODE_DESC := {
 	"Duel": "1v1 against a ranked rival. First to 3 rounds.",
 	"Team DM": "5v5: you + 4 bots vs 5 bots. Respawns. First team to 40 kills (5 min).",
-	"Bomb": "5v5 rounds. Attack: plant on A or B (hold E). Defend: defuse it (hold E). Sides swap after 3, first to 4.",
+	"Bomb": "5v5 rounds with buying. Attack: plant on A or B (hold E). Defend: defuse it (hold E). Sides swap after 6, first to 7.",
+	"Deathmatch": "Warm-up: everyone for themselves, instant respawn, any gun free (B). 10 min or first to 30 kills.",
 }
 
 var _map_cards: Dictionary = {}
@@ -393,9 +395,9 @@ func _build_play_page() -> void:
 		var mode_name: String = Meta.MODES[i]
 		var mb := Button.new()
 		mb.text = MODE_LABELS[mode_name]
-		mb.position = Vector2(956 + i * 92, 102)
-		mb.size = Vector2(86, 40)
-		mb.add_theme_font_size_override("font_size", 15)
+		mb.position = Vector2(956 + i * 68, 102)
+		mb.size = Vector2(64, 40)
+		mb.add_theme_font_size_override("font_size", 12)
 		mb.focus_mode = Control.FOCUS_NONE
 		mb.pressed.connect(_on_mode_pressed.bind(mode_name))
 		page.add_child(mb)

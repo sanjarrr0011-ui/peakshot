@@ -357,6 +357,62 @@ func _draw_radar() -> void:
 
 
 ## rows: [{name, kills, deaths, team, alive, me, extra}], sorted by the caller.
+var _chat_box: VBoxContainer
+
+
+## Team chat line (bot callouts, MVP...). Lines fade out after a few seconds.
+func chat(text: String, color: Color = Color(0.85, 0.95, 1.0)) -> void:
+	if _chat_box == null:
+		_chat_box = VBoxContainer.new()
+		_chat_box.position = Vector2(24, 470)
+		_chat_box.size = Vector2(520, 130)
+		_chat_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_chat_box.alignment = BoxContainer.ALIGNMENT_END
+		get_child(0).add_child(_chat_box)
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_size_override("font_size", 16)
+	l.add_theme_color_override("font_color", color)
+	l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.85))
+	l.add_theme_constant_override("outline_size", 4)
+	_chat_box.add_child(l)
+	while _chat_box.get_child_count() > 5:
+		_chat_box.get_child(0).free()
+	var tw := l.create_tween()
+	tw.tween_interval(6.0)
+	tw.tween_property(l, "modulate:a", 0.0, 0.6)
+	tw.tween_callback(l.queue_free)
+
+
+var _report_panel: PanelContainer
+var _report_label: Label
+var _report_t := 0.0
+
+
+## Damage report / round summary box (left side), hidden after `secs`.
+func show_report(text: String, secs: float) -> void:
+	if _report_panel == null:
+		_report_panel = PanelContainer.new()
+		_report_panel.position = Vector2(24, 250)
+		_report_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var st := StyleBoxFlat.new()
+		st.bg_color = Color(0.02, 0.03, 0.06, 0.82)
+		st.border_color = Color(1.0, 0.75, 0.3, 0.6)
+		st.set_border_width_all(1)
+		st.set_corner_radius_all(6)
+		st.set_content_margin_all(12)
+		_report_panel.add_theme_stylebox_override("panel", st)
+		_report_label = Label.new()
+		_report_label.add_theme_font_size_override("font_size", 16)
+		_report_label.add_theme_color_override("font_color", Color(0.95, 0.93, 0.85))
+		_report_panel.add_child(_report_label)
+		get_child(0).add_child(_report_panel)
+	_report_label.text = text
+	_report_panel.reset_size()
+	_report_panel.visible = true
+	_report_t = secs
+
+
 func show_scoreboard(on: bool, title: String = "", rows: Array = []) -> void:
 	_board.visible = on
 	if not on:
@@ -364,7 +420,7 @@ func show_scoreboard(on: bool, title: String = "", rows: Array = []) -> void:
 	_board_title.text = title
 	for c: Node in _board_rows.get_children():
 		c.free()
-	_board_rows.add_child(_board_line("PLAYER", "K", "D", "K/D", Color(0.6, 0.68, 0.8), false))
+	_board_rows.add_child(_board_line("PLAYER", ["K", "A", "D", "ADR", "HS%", "MVP"], Color(0.6, 0.68, 0.8), false))
 	var last_team := -1
 	for r: Dictionary in rows:
 		if int(r["team"]) != last_team and last_team != -1:
@@ -376,11 +432,12 @@ func show_scoreboard(on: bool, title: String = "", rows: Array = []) -> void:
 		if not bool(r["alive"]):
 			col = col.darkened(0.45)
 		var nm := str(r["name"]) + ("   ☠" if not bool(r["alive"]) else "") + str(r.get("extra", ""))
-		var kd := float(r["kills"]) / float(maxi(int(r["deaths"]), 1))
-		_board_rows.add_child(_board_line(nm, str(r["kills"]), str(r["deaths"]), "%.2f" % kd, col, bool(r["me"])))
+		var cells := [str(r["kills"]), str(r.get("assists", 0)), str(r["deaths"]), str(r.get("dmg", 0)),
+			str(r.get("hs", 0)), "★".repeat(mini(int(r.get("mvp", 0)), 5)) if int(r.get("mvp", 0)) > 0 else ""]
+		_board_rows.add_child(_board_line(nm, cells, col, bool(r["me"])))
 
 
-func _board_line(n: String, k: String, d: String, kd: String, col: Color, me: bool) -> Control:
+func _board_line(n: String, cells: Array, col: Color, me: bool) -> Control:
 	var row := Panel.new()
 	row.custom_minimum_size = Vector2(840, 34)
 	var st := StyleBoxFlat.new()
@@ -388,7 +445,9 @@ func _board_line(n: String, k: String, d: String, kd: String, col: Color, me: bo
 	st.set_corner_radius_all(4)
 	row.add_theme_stylebox_override("panel", st)
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var cols := [[n, 20.0, 480.0, HORIZONTAL_ALIGNMENT_LEFT], [k, 500.0, 100.0, HORIZONTAL_ALIGNMENT_CENTER], [d, 610.0, 100.0, HORIZONTAL_ALIGNMENT_CENTER], [kd, 720.0, 100.0, HORIZONTAL_ALIGNMENT_CENTER]]
+	var cols := [[n, 20.0, 380.0, HORIZONTAL_ALIGNMENT_LEFT]]
+	for i in cells.size():
+		cols.append([cells[i], 400.0 + i * 72.0, 70.0, HORIZONTAL_ALIGNMENT_CENTER])
 	for c: Array in cols:
 		var l := _make_label(row, Vector2(float(c[1]), 2.0), Vector2(float(c[2]), 30.0), 19, c[3])
 		l.text = str(c[0])
@@ -629,6 +688,10 @@ func set_zoom(level: int) -> void:
 
 func _process(delta: float) -> void:
 	_tick_extras(delta)
+	if _report_t > 0.0:
+		_report_t -= delta
+		if _report_t <= 0.0 and _report_panel != null:
+			_report_panel.visible = false
 	if _blind_t > 0.0:
 		_blind_t = maxf(_blind_t - delta, 0.0)
 		# Fully white for most of it, then fades out quickly at the end.

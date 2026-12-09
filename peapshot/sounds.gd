@@ -33,15 +33,39 @@ func play(sound_name: String, pitch_range: float = 0.04, volume_db: float = 0.0)
 
 ## Plays a sound that comes from somewhere in the world: quieter (and slightly
 ## duller) the further it is from the active camera, silent beyond ~60 m.
+## World sounds are real 3D sources: you hear WHERE steps and shots come from
+## (left / right / behind), and they fade with distance like in CS.
+const MAX_3D := 32
+var _players3d: Array[AudioStreamPlayer3D] = []
+var _p3_idx := 0
+
+
 func play_at(sound_name: String, world_pos: Vector3, pitch_range: float = 0.04, volume_db: float = 0.0) -> void:
+	if not _streams.has(sound_name):
+		return
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
 		play(sound_name, pitch_range, volume_db)
 		return
-	var dist := cam.global_position.distance_to(world_pos)
-	if dist > 60.0:
+	if cam.global_position.distance_to(world_pos) > 75.0:
 		return
-	play(sound_name, pitch_range, volume_db - clampf(dist * 0.45, 0.0, 26.0))
+	if _players3d.is_empty():
+		for i in MAX_3D:
+			var p3 := AudioStreamPlayer3D.new()
+			p3.bus = &"Master"
+			p3.attenuation_model = AudioStreamPlayer3D.ATTENUATION_INVERSE_DISTANCE
+			p3.unit_size = 9.0
+			p3.max_distance = 75.0
+			p3.panning_strength = 1.4
+			add_child(p3)
+			_players3d.append(p3)
+	var p := _players3d[_p3_idx]
+	_p3_idx = (_p3_idx + 1) % MAX_3D
+	p.stream = _streams[sound_name]
+	p.global_position = world_pos
+	p.pitch_scale = randf_range(1.0 - pitch_range, 1.0 + pitch_range)
+	p.volume_db = volume_db + 4.0
+	p.play()
 
 
 func _build_sounds() -> void:
@@ -50,6 +74,7 @@ func _build_sounds() -> void:
 	_streams["defuse"] = _synth_fanfare(true)
 	_streams["explosion"] = _synth_explosion()
 	_streams["nade_bounce"] = _synth_tink()
+	_streams["helmet"] = _synth_helmet()
 	_streams["flashbang"] = _synth_flashbang()
 	_streams["smoke_hiss"] = _synth_hiss()
 	_streams["awm"] = _synth_awm()
@@ -183,6 +208,19 @@ func _synth_rifle(body_hz: float, duration: float, weight: float) -> AudioStream
 		var tail := lp * exp(-t * 14.0) * 0.8
 		var thump := sin(2.0 * PI * body_hz * t * (1.0 - t * 1.5)) * exp(-t * 28.0) * weight
 		arr[i] = clampf(crack * 0.7 + tail + thump * 0.6, -1.0, 1.0) * 0.9
+	return _make_wav(arr)
+
+
+## Bullet on a helmet: bright metallic ding with a short ring.
+func _synth_helmet() -> AudioStreamWAV:
+	var count := int(SAMPLE_RATE * 0.35)
+	var arr := PackedFloat32Array()
+	arr.resize(count)
+	for i in count:
+		var t := float(i) / float(SAMPLE_RATE)
+		var ring := sin(2.0 * PI * 1850.0 * t) * 0.5 + sin(2.0 * PI * 2960.0 * t) * 0.3 + sin(2.0 * PI * 4400.0 * t) * 0.15
+		var click := (randf() * 2.0 - 1.0) * exp(-t * 300.0)
+		arr[i] = clampf(ring * exp(-t * 11.0) + click * 0.6, -1.0, 1.0) * 0.85
 	return _make_wav(arr)
 
 

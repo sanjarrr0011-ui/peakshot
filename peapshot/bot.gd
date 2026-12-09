@@ -35,6 +35,7 @@ var goal := Vector3.INF
 var goal_action := ""           # "", "plant", "defuse", "hold"
 var goal_look := Vector3.INF    # where to watch while holding
 var on_route := false           # walking an attack lane: only fight what is close
+signal spotted(enemy: Actor)    # first sight of an enemy after a while (team callouts)
 
 ## Current target (the closest visible enemy, or the duel opponent).
 var target: Actor
@@ -584,6 +585,8 @@ func _maybe_throw() -> void:
 
 ## First sight of a target: the crosshair lands near it with a flick error, then has to settle.
 func _acquire(e: Actor, point: Vector3) -> void:
+	if _lost_t > 3.0:
+		spotted.emit(e)
 	var dist := global_position.distance_to(e.global_position)
 	var err := flick_error * clampf(dist / 10.0, 0.4, 2.5)
 	var off := Vector3(randf_range(-1.0, 1.0), randf_range(-0.5, 0.7), randf_range(-1.0, 1.0)).normalized() * err

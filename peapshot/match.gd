@@ -27,6 +27,9 @@ const TEAM_SIZE := 5
 const TDM_KILLS := 40
 const TDM_TIME := 300.0
 const RESPAWN_TIME := 2.5
+const DM_KILLS := 30          # Deathmatch: first player to 30 kills wins
+const DM_TIME := 600.0
+const DM_RESPAWN := 1.5
 const SPAWN_PROTECT := 1.5
 
 const BOMB_WINS := 7          # first to 7 (max 12 rounds), sides swap after 6
@@ -94,7 +97,14 @@ var _bomb_node: Node3D
 var _bomb_light: OmniLight3D
 var _spectate_cam: Camera3D
 var _pause_layer: CanvasLayer
-var _stats: Dictionary = {}        # Actor -> {kills, deaths}
+var _stats: Dictionary = {}        # Actor -> {kills, deaths, assists, dmg, hs, mvp}
+var _dmg_round := {}               # attacker -> {victim -> [damage, hits]} (this round / life)
+var _round_k := {}                 # Actor -> kills this round (MVP)
+var _killcam_t := 0.0
+var _killcam: Actor
+var _report := {}                  # client: last damage report from the host
+var _callout_cd := {}              # Bot -> seconds before it talks again
+var _callout_global := 0.0
 var _spotted: Dictionary = {}      # enemy Actor -> seconds left on the radar
 var _streak := 0
 var _streak_t := -10.0
@@ -491,6 +501,15 @@ func _start_match(map_name: String) -> void:
 		bot.setup(player)
 		hud.set_enemy_info(opponent)
 		bot.health_changed.connect(hud.set_enemy_hp)
+	elif mode == "Deathmatch":
+		# Everyone for themselves: every bot is its own team.
+		for i in TEAM_SIZE * 2 - 1:
+			var rival := Meta.make_opponent(Meta.difficulty)
+			rival["name"] = str(names.pop_back())
+			enemy_profiles.append(rival)
+			_spawn_bot(i + 1, rival, false)
+		opponent = {"name": "Deathmatch", "rating": int(enemy_profiles[0]["rating"]), "rank_index": 0,
+			"rank": "WARMUP", "color": Color(0.95, 0.4, 0.8), "level": 1}
 	else:
 		for i in TEAM_SIZE - 1:
 			var ally := Meta.make_opponent(Meta.difficulty)
@@ -518,6 +537,10 @@ func _start_match(map_name: String) -> void:
 		_host_add_humans()
 	for a: Actor in actors:
 		a.died.connect(_on_actor_died.bind(a))
+		a.damaged.connect(_on_actor_damaged.bind(a))
+		if a is Bot and not (a is RemoteActor):
+			(a as Bot).spotted.connect(func(e: Actor) -> void:
+				_callout(a, "Contact%s! %s" % [_zone_suffix(e.global_position), e.weapon_name()]))
 	if net.is_host:
 		_host_wire_network()
 
@@ -529,6 +552,8 @@ func _start_match(map_name: String) -> void:
 		_build_bomb_props()
 	if mode == "Team DM":
 		_clock = TDM_TIME
+	elif mode == "Deathmatch":
+		_clock = DM_TIME
 
 	hud.set_mode(mode)
 	menu.hide()
@@ -594,6 +619,10 @@ func _begin_round() -> void:
 				act.keep_loadout = act.alive and _round_num > 0
 	_reset_econ = false
 	for act: Actor in actors:
+		if mode == "Deathmatch":
+			var dp := _safe_spawn(act.team)
+			act.reset_actor(dp, randf() * TAU)
+			continue
 		var p := _spawn_point(act.team, counts[act.team])
 		counts[act.team] += 1
 		var enemy_side := b if _team_on_side_a(act.team) else a
@@ -609,6 +638,9 @@ func _begin_round() -> void:
 		h.set_side_model(_team_on_side_a(h.team))
 	_respawn.clear()
 	_round_kills = 0
+	_dmg_round.clear()
+	_round_k.clear()
+	_killcam_t = 0.0
 	hud.show_scoreboard(false)
 	hud.set_hp(player.hp, Actor.MAX_HP)
 	if bot != null:
@@ -662,7 +694,7 @@ func _process(delta: float) -> void:
 			else:
 				_center(str(ceili(_timer)))
 		State.PLAYING:
-			if mode == "Team DM":
+			if mode == "Team DM" or mode == "Deathmatch":
 				_tick_tdm(delta)
 			elif mode == "Bomb":
 				_tick_bomb(delta)
@@ -692,7 +724,7 @@ func _match_finished() -> bool:
 	match mode:
 		"Bomb":
 			return score_player >= BOMB_WINS or score_bot >= BOMB_WINS
-		"Team DM":
+		"Team DM", "Deathmatch":
 			return _match_done
 		_:
 			return score_player >= WINS_NEEDED or score_bot >= WINS_NEEDED
@@ -730,6 +762,9 @@ func _update_score_hud() -> void:
 			hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
 			hud.set_sub_text("FIRST TO %d   ·   %s" % [TDM_KILLS, _fmt_time(_clock)])
 			hud.set_alive(_alive(0), _team_count(0), _alive(1), _team_count(1))
+		"Deathmatch":
+			hud.set_score_text(_dm_score_text())
+			hud.set_sub_text("WARMUP DEATHMATCH   ·   FIRST TO %d   ·   %s" % [DM_KILLS, _fmt_time(_clock)])
 		"Bomb":
 			hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
 			var side := "ATTACK" if _player_attacking else "DEFEND"
@@ -752,7 +787,7 @@ func _on_player_shot(hit: bool, headshot: bool, killed: bool) -> void:
 ## Per-actor K/D for the scoreboard.
 func _stat(a: Actor) -> Dictionary:
 	if not _stats.has(a):
-		_stats[a] = {"kills": 0, "deaths": 0}
+		_stats[a] = {"kills": 0, "deaths": 0, "assists": 0, "dmg": 0, "hs": 0, "mvp": 0, "rounds": 0}
 	return _stats[a]
 
 
@@ -792,7 +827,11 @@ func _update_scoreboard() -> void:
 		var extra := ""
 		if mode == "Bomb" and a == _bomb_carrier:
 			extra = "   [BOMB]"
-		rows.append({"name": _actor_name(a), "kills": s["kills"], "deaths": s["deaths"], "team": a.team,
+		var shots_k := maxi(int(s["kills"]), 1)
+		var adr := float(s["dmg"]) / float(maxi(int(s["rounds"]), 1)) if mode == "Bomb" else float(s["dmg"])
+		rows.append({"name": _actor_name(a), "kills": s["kills"], "deaths": s["deaths"], "assists": s["assists"],
+			"dmg": int(round(adr)), "hs": int(round(100.0 * float(s["hs"]) / float(shots_k))), "mvp": s["mvp"],
+			"team": 0 if mode == "Deathmatch" else (0 if a.team == player.team else 1),
 			"alive": a.alive, "me": a == player, "extra": extra})
 	rows.sort_custom(func(x: Dictionary, y: Dictionary) -> bool:
 		if int(x["team"]) != int(y["team"]):
@@ -812,11 +851,12 @@ func _update_radar(delta: float) -> void:
 		_spotted[e] = float(_spotted[e]) - delta
 		if float(_spotted[e]) <= 0.0:
 			_spotted.erase(e)
-	for b: Bot in bots:
-		if b.team == 0 and b.alive and b._target_vis and b.target != null:
-			_spotted[b.target] = 1.5
+	# Enemies your team-mates can see show up on your radar too.
+	for b: Actor in actors:
+		if b is Bot and b != player and b.team == player.team and b.alive and (b as Bot)._target_vis and (b as Bot).target != null:
+			_spotted[(b as Bot).target] = 1.5
 	for a: Actor in actors:
-		if a.team == 1 and a.alive and (a.is_loud() or _player_sees(a)):
+		if a.team != player.team and a.alive and (a.is_loud() or _player_sees(a)):
 			_spotted[a] = 1.5
 	var pts: Array = []
 	if mode == "Bomb":
@@ -827,7 +867,7 @@ func _update_radar(delta: float) -> void:
 	for a: Actor in actors:
 		if a == player:
 			continue
-		if a.team == 0:
+		if a.team == player.team:
 			pts.append([a.global_position, Color(0.4, 0.8, 1.0) if a.alive else Color(0.4, 0.6, 0.8, 0.6), "ally" if a.alive else "dead"])
 		elif a.alive and _spotted.has(a):
 			pts.append([a.global_position, Color(1.0, 0.3, 0.28), "enemy"])
@@ -871,6 +911,23 @@ func _on_actor_died(who: Actor) -> void:
 	_stat(who)["deaths"] += 1
 	if killer != null and killer != who and killer.team != who.team:
 		_stat(killer)["kills"] += 1
+		_round_k[killer] = int(_round_k.get(killer, 0)) + 1
+		if who.last_hit_head:
+			_stat(killer)["hs"] += 1
+	# Assists: anybody else on the killer's side who did 40+ damage to the victim.
+	for att: Actor in _dmg_round.keys():
+		if att != killer and att != who and att.team != who.team:
+			var per: Dictionary = _dmg_round[att]
+			if per.has(who) and int(per[who][0]) >= 40:
+				_stat(att)["assists"] += 1
+	if who is Bot and not (who is RemoteActor) and killer != null and killer != who:
+		_callout(who, "I'm down! %s%s" % [killer.weapon_name(), _zone_suffix(killer.global_position)], true)
+	if who == player and killer != null and killer != who:
+		_show_death_report(killer)
+		_killcam = killer
+		_killcam_t = 2.2 if mode != "Bomb" else 3.0
+	elif net.is_host and who is RemoteActor and killer != null and killer != who:
+		net.event("report", {"text": _report_text(who, killer), "k": killer.net_id}, 0, (who as RemoteActor).peer_id)
 
 	match mode:
 		"Duel":
@@ -884,6 +941,18 @@ func _on_actor_died(who: Actor) -> void:
 				_center("ROUND LOST")
 			for act: Actor in actors:
 				act.set_frozen(true)
+		"Deathmatch":
+			_respawn[who] = DM_RESPAWN
+			_drop_from(who)
+			if killer != null and killer != who:
+				score_player = int(_stat(player)["kills"])
+				var top := 0
+				for a: Actor in actors:
+					if a != player:
+						top = maxi(top, int(_stat(a)["kills"]))
+				score_bot = top
+				if int(_stat(killer)["kills"]) >= DM_KILLS:
+					_finish_tdm()
 		"Team DM":
 			if killer != null and killer.team != who.team:
 				if killer.team == 0:
@@ -931,12 +1000,16 @@ func _finish_tdm() -> void:
 	_match_done = true
 	state = State.ROUND_OVER
 	_timer = ROUND_OVER_TIME + 0.5
-	_center("VICTORY" if score_player > score_bot else ("DRAW" if score_player == score_bot else "DEFEAT"))
+	if mode == "Deathmatch":
+		_center("TOP FRAGGER!" if score_player > score_bot else ("DRAW" if score_player == score_bot else "WARMUP OVER"))
+	else:
+		_center("VICTORY" if score_player > score_bot else ("DRAW" if score_player == score_bot else "DEFEAT"))
 	for act: Actor in actors:
 		act.set_frozen(true)
 
 
 func _respawn_actor(a: Actor) -> void:
+	_forget_damage(a)
 	var p := _safe_spawn(a.team)
 	var b: Vector3 = current_map.get("spawn_b", Vector3(25.0, 0.1, 0.0))
 	var look := Vector3.ZERO if p.distance_to(Vector3.ZERO) > 6.0 else b
@@ -1221,6 +1294,8 @@ func _plant(c: Actor, site: String) -> void:
 	_bomb_carrier = null
 	_bomb_state = "planted"
 	c.add_money(300)
+	if c is Bot:
+		_callout(c, "Bomb planted on %s, play the bomb!" % site, true)
 	_bomb_site = site
 	_bomb_timer = BOMB_TIMER
 	_bomb_pos = Vector3(c.global_position.x, c.global_position.y, c.global_position.z) - c.global_transform.basis.z * 0.6
@@ -1303,6 +1378,7 @@ func _round_end(winner: int, reason: String) -> void:
 	for act: Actor in actors:
 		act.busy = false
 		act.set_frozen(true)
+	_round_mvp(winner)
 	# Economy: winners get the win reward, losers a loss bonus that grows with
 	# consecutive losses; attackers who planted get a bit extra even if they lost.
 	var loser := 1 - winner
@@ -1368,6 +1444,8 @@ func _assign_bomb_goals() -> void:
 			or (laning > 0 and waiting >= maxi(1, int(ceil(float(laning) * 0.75)))) or human_attacker and _round_t > 18.0):
 		_execute = true
 		_execute_utility(attackers, site_c)
+		if not attackers.is_empty():
+			_callout(attackers[0], "Go go go! Hitting %s" % _attack_site, true)
 	for i in attackers.size():
 		var b := attackers[i]
 		var off := Vector3(cos(float(i) * 2.1), 0.0, sin(float(i) * 2.1)) * 2.2
@@ -1415,6 +1493,8 @@ func _assign_bomb_goals() -> void:
 			threat_at_bomb = true
 		for s: String in ["A", "B"]:
 			if seen.distance_to(sa0 if s == "A" else sb0) < 24.0:
+				if _hot_site != s:
+					_callout(b, "Enemies at %s! Rotate!" % s, true)
 				_hot_site = s
 				_hot_t = 20.0
 	var defuser: Bot = null
@@ -1437,6 +1517,8 @@ func _assign_bomb_goals() -> void:
 				else:
 					b.goal = _bomb_pos
 					b.goal_action = "defuse"
+					if b.global_position.distance_to(_bomb_pos) < 3.0:
+						_callout(b, "Defusing, cover me!")
 			else:
 				b.goal = _bomb_pos + Vector3(2.0, 0.0, 2.0 * float(i - 1))
 				b.goal_action = "hold"
@@ -1483,10 +1565,12 @@ func _host_add_humans() -> void:
 		var t := 1 if friends_vs_host else 0
 		if k % 2 == 1:
 			t = 1 - t
+		if mode == "Deathmatch":
+			t = 20 + k
 		k += 1
 		# Remove one bot of that team to keep the teams 5 v 5.
 		for b: Bot in bots:
-			if b.team == t:
+			if b.team == t or (mode == "Deathmatch" and b.team > 0 and b.team < 20):
 				bots.erase(b)
 				actors.erase(b)
 				b.queue_free()
@@ -1605,7 +1689,16 @@ func net_snapshot() -> Dictionary:
 		"car": _bomb_carrier.net_id if _bomb_carrier != null else -1, "pt": _plant_t,
 		"def": _defuser.net_id if _defuser != null else -1, "dt": _defuse_t,
 		"atk": _attack_team() if mode == "Bomb" else 0, "buy": _buy_t, "mode": mode,
+		"stats": _stats_for_net(),
 	}
+
+
+func _stats_for_net() -> Array:
+	var out := []
+	for a: Actor in actors:
+		var s := _stat(a)
+		out.append([a.net_id, s["kills"], s["assists"], s["deaths"], s["dmg"], s["hs"], s["mvp"], s["rounds"]])
+	return out
 
 
 # --- Client side ------------------------------------------------------------------------
@@ -1688,6 +1781,10 @@ func net_apply_snapshot(data: Dictionary) -> void:
 	_bomb_pos = data["bp"]
 	_bomb_site = str(data["bsite"])
 	_bomb_timer = float(data["bt"])
+	for st: Array in data.get("stats", []):
+		var who: Actor = _by_id.get(int(st[0]))
+		if who != null:
+			_stats[who] = {"kills": st[1], "assists": st[2], "deaths": st[3], "dmg": st[4], "hs": st[5], "mvp": st[6], "rounds": st[7]}
 	for e: Array in data["b"]:
 		var a: Actor = _by_id.get(int(e[0]))
 		if a == null:
@@ -1750,6 +1847,13 @@ func net_on_event(kind: String, d: Dictionary) -> void:
 					player._on_damaged(bool(d["head"]), player.global_position - (d["dir"] as Vector3) * 5.0)
 		"loadout":
 			player.apply_loadout(d["lo"], int(d["w"]))
+		"report":
+			hud.show_report(str(d["text"]), 6.0)
+		"feed":
+			hud.chat(str(d["text"]), Color(1.0, 0.85, 0.4))
+		"chat":
+			if int(d.get("team", -1)) == player.team:
+				hud.chat(str(d["text"]))
 		"drop":
 			_spawn_drop(int(d["w"]), 0, 0, d["pos"], int(d["id"]))
 		"undrop":
@@ -1770,6 +1874,9 @@ func net_on_event(kind: String, d: Dictionary) -> void:
 			if victim != null:
 				hud.add_kill(_name_for(killer), _name_for(victim), str(d["w"]), bool(d["h"]),
 					victim.team != player.team, killer == player or victim == player)
+				if victim == player and killer != null and killer != player:
+					_killcam = killer
+					_killcam_t = 2.2 if mode != "Bomb" else 3.0
 		"end":
 			var mine := int(d["sp"]) if player.team == 0 else int(d["sb"])
 			var theirs := int(d["sb"]) if player.team == 0 else int(d["sp"])
@@ -1837,9 +1944,13 @@ func _client_process(delta: float) -> void:
 			hud.set_sub_text("%s   ·   BOMB PLANTED ON %s   ·   %s" % [side, _bomb_site, _fmt_time(_bomb_timer)], RED)
 		else:
 			hud.set_sub_text("%s   ·   ROUND %d   ·   %s" % [side, _round_num + 1, _fmt_time(_clock)])
+	elif mode == "Deathmatch":
+		hud.set_score_text(_dm_score_text())
+		hud.set_sub_text("WARMUP DEATHMATCH   ·   FIRST TO %d   ·   %s" % [DM_KILLS, _fmt_time(_clock)])
 	else:
 		hud.set_sub_text("FIRST TO %d   ·   %s" % [TDM_KILLS, _fmt_time(_clock)])
-	hud.set_alive(_alive(0), _team_count(0), _alive(1), _team_count(1))
+	if mode != "Deathmatch":
+		hud.set_alive(_alive(0), _team_count(0), _alive(1), _team_count(1))
 	# Bomb: where it is, our own plant / defuse hints and progress.
 	if mode == "Bomb":
 		if _bomb_node != null:
@@ -1864,7 +1975,156 @@ func _client_process(delta: float) -> void:
 			hud.set_objective(hint)
 	_update_radar(delta)
 	_update_spectator(delta)
+	_update_scoreboard()
 	hud.set_mouse_hint(Input.mouse_mode != Input.MOUSE_MODE_CAPTURED and not hud.is_buy_open() and not _pause_layer.visible)
+
+
+# --- Stats, damage reports, killcam ---------------------------------------------------
+
+func _on_actor_damaged(amount: int, attacker: Actor, _head: bool, victim: Actor) -> void:
+	if attacker == null or attacker == victim or attacker.team == victim.team or amount <= 0:
+		return
+	_stat(attacker)["dmg"] += amount
+	var per: Dictionary = _dmg_round.get(attacker, {})
+	var cur: Array = per.get(victim, [0, 0])
+	per[victim] = [int(cur[0]) + amount, int(cur[1]) + 1]
+	_dmg_round[attacker] = per
+
+
+## CS-style "damage given / taken" lines for `who` (who was just killed by `killer`).
+func _report_text(who: Actor, killer: Actor) -> String:
+	var lines: Array[String] = []
+	var hp_left := killer.hp if killer.alive else 0
+	lines.append("KILLED BY  %s   (%s%s)   ·   %d HP left" % [_actor_name(killer).to_upper(),
+		who.last_weapon, ", HEADSHOT" if who.last_hit_head else "", hp_left])
+	var given: Dictionary = _dmg_round.get(who, {})
+	if not given.is_empty():
+		lines.append("DAMAGE GIVEN:")
+		for v: Actor in given.keys():
+			lines.append("   %s   %d in %d hit%s" % [_actor_name(v), int(given[v][0]), int(given[v][1]), "" if int(given[v][1]) == 1 else "s"])
+	var taken := []
+	for att: Actor in _dmg_round.keys():
+		var per: Dictionary = _dmg_round[att]
+		if per.has(who):
+			taken.append("   %s   %d in %d hit%s" % [_actor_name(att), int(per[who][0]), int(per[who][1]), "" if int(per[who][1]) == 1 else "s"])
+	if not taken.is_empty():
+		lines.append("DAMAGE TAKEN:")
+		for t: String in taken:
+			lines.append(t)
+	return "\n".join(lines)
+
+
+func _show_death_report(killer: Actor) -> void:
+	hud.show_report(_report_text(player, killer), 6.0)
+
+
+func _dm_score_text() -> String:
+	var leader: Actor = null
+	for a: Actor in actors:
+		if leader == null or int(_stat(a)["kills"]) > int(_stat(leader)["kills"]):
+			leader = a
+	var mine := int(_stat(player)["kills"])
+	if leader == null or leader == player:
+		return "YOU LEAD   ·   %d KILLS" % mine
+	return "YOU %d   ·   LEADER %s %d" % [mine, _actor_name(leader).to_upper(), int(_stat(leader)["kills"])]
+
+
+## Where on the map a position is, for callouts ("" if nowhere special).
+func _zone_name(pos: Vector3) -> String:
+	var zones := {}
+	if mode == "Bomb":
+		zones["A"] = _site_pos("A")
+		zones["B"] = _site_pos("B")
+	zones["mid"] = current_map.get("mid", Vector3.ZERO)
+	zones["T spawn"] = current_map.get("spawn_a", Vector3.ZERO)
+	zones["CT spawn"] = current_map.get("spawn_b", Vector3.ZERO)
+	var best := ""
+	var bd := 20.0
+	for n: String in zones:
+		var d := Vector2(pos.x - (zones[n] as Vector3).x, pos.z - (zones[n] as Vector3).z).length()
+		if d < bd:
+			bd = d
+			best = n
+	return best
+
+
+func _zone_suffix(pos: Vector3) -> String:
+	var z := _zone_name(pos)
+	return "" if z == "" else " " + z
+
+
+## A bot says something in its team chat (rate limited so the chat stays readable).
+func _callout(b: Actor, text: String, force: bool = false) -> void:
+	if b == null or not is_instance_valid(b) or b == player or mode == "Duel" or mode == "Deathmatch":
+		return
+	var now := Time.get_ticks_msec() / 1000.0
+	if not force and (now < _callout_global or now < float(_callout_cd.get(b, 0.0))):
+		return
+	_callout_global = now + 1.5
+	_callout_cd[b] = now + 7.0
+	var line := "%s: %s" % [b.display_name, text]
+	if player != null and b.team == player.team:
+		hud.chat(line)
+	if net.is_host:
+		net.event("chat", {"text": line, "team": b.team})
+
+
+## A fresh life (Team DM / Deathmatch respawn): forget who hurt whom in the last one.
+func _forget_damage(a: Actor) -> void:
+	_dmg_round.erase(a)
+	for att: Actor in _dmg_round.keys():
+		(_dmg_round[att] as Dictionary).erase(a)
+
+
+## Round over (Bomb): MVP of the winning side and a short summary for the player.
+func _round_mvp(winner: int) -> void:
+	var best: Actor = null
+	var best_k := -1
+	var best_d := -1
+	for a: Actor in actors:
+		_stat(a)["rounds"] += 1
+		if a.team != winner:
+			continue
+		var k := int(_round_k.get(a, 0))
+		var d := 0
+		for v in (_dmg_round.get(a, {}) as Dictionary).values():
+			d += int(v[0])
+		if k > best_k or (k == best_k and d > best_d):
+			best = a
+			best_k = k
+			best_d = d
+	if best != null and best_k > 0:
+		_stat(best)["mvp"] += 1
+		hud.announce("MVP: %s" % _actor_name(best).to_upper(), Color(1.0, 0.85, 0.3))
+		if net.is_host:
+			net.event("feed", {"text": "★ MVP: %s (%d kills)" % [best.display_name, best_k]})
+	if player != null and player.alive:
+		var dmg := 0
+		for v in (_dmg_round.get(player, {}) as Dictionary).values():
+			dmg += int(v[0])
+		hud.show_report("ROUND %d   ·   %d kill%s   ·   %d damage" % [_round_num, int(_round_k.get(player, 0)),
+			"" if int(_round_k.get(player, 0)) == 1 else "s", dmg], 3.5)
+	_round_k.clear()
+
+
+## Killcam: for a few seconds after you die, watch through your killer's eyes.
+func _tick_killcam(delta: float) -> bool:
+	if _killcam_t <= 0.0 or player == null or player.alive:
+		_killcam_t = 0.0
+		return false
+	_killcam_t -= delta
+	if _killcam == null or not is_instance_valid(_killcam):
+		_killcam_t = 0.0
+		return false
+	var eye := _killcam.get_aim_origin()
+	_spectate_cam.current = true
+	_spectate_cam.global_position = eye
+	_spectate_cam.look_at(eye + _killcam.get_aim_direction() * 10.0, Vector3.UP)
+	hud.set_objective("KILLCAM  ·  %s" % _actor_name(_killcam).to_upper())
+	if _killcam_t <= 0.0:
+		_stop_spectating()
+		hud.set_objective("")
+	return true
 
 
 # --- Weapons on the floor -----------------------------------------------------------
@@ -2111,6 +2371,8 @@ func _next_waypoint(b: Bot, i: int, routes: Array) -> Vector3:
 # --- Spectating (Bomb mode, after you die) -----------------------------------
 
 func _update_spectator(delta: float) -> void:
+	if _tick_killcam(delta):
+		return
 	if mode != "Bomb" or player == null or player.alive:
 		if _spectating != null:
 			_stop_spectating()

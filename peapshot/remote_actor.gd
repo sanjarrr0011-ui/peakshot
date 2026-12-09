@@ -53,6 +53,13 @@ func _physics_process(delta: float) -> void:
 		rotation.y = lerp_angle(rotation.y, _net_yaw, clampf(delta * 20.0, 0.0, 1.0))
 	velocity = _net_vel
 	is_crouching = _net_crouch
+	# Footsteps for running players (walking / crouching stays silent, like in CS).
+	var sp := Vector2(_net_vel.x, _net_vel.z).length()
+	if sp > BASE_SPEED * 0.55 and not _net_crouch:
+		_step_timer -= delta * (sp / BASE_SPEED)
+		if _step_timer <= 0.0:
+			_step_timer = 0.36
+			_snd("footstep", 0.08, -3.0)
 	if _head != null:
 		var target_head_y := _head_base_y - 0.55 if is_crouching else _head_base_y
 		_head.position.y = lerpf(_head.position.y, target_head_y, clampf(delta * 14.0, 0.0, 1.0))
