@@ -17,6 +17,7 @@ const BUY_GROUPS := [
 	["PISTOLS", [["Glock", "2", 200], ["Desert Eagle", "3", 700]]],
 	["SMG / HEAVY", [["SMG", "4", 1250], ["Shotgun", "5", 1100]]],
 	["RIFLES", [["AK", "7", 2700], ["M4", "8", 3100], ["Scout", "6", 1700], ["AWM", "0", 4750]]],
+	["GEAR", [["Kevlar", "kevlar", 650], ["Kevlar + Helmet", "helmet", 1000]]],
 	["GRENADES", [["HE grenade", "he", 300], ["Flashbang", "flash", 200], ["Smoke", "smoke", 300]]],
 ]
 
@@ -655,10 +656,24 @@ func _process(delta: float) -> void:
 
 # --- Public API ------------------------------------------------------------
 
+var _armor := 0
+var _helmet := false
+
+
+func set_armor(armor: int, helmet: bool) -> void:
+	if armor == _armor and helmet == _helmet:
+		return
+	_armor = armor
+	_helmet = helmet
+	set_hp(int(_hp_bar.value), int(_hp_bar.max_value))
+
+
 func set_hp(hp: int, max_hp: int) -> void:
 	_hp_bar.max_value = max_hp
 	_hp_bar.value = hp
 	_hp_label.text = "%d HP" % hp
+	if _armor > 0:
+		_hp_label.text += "   ·   %s %d" % ["ARMOR+H" if _helmet else "ARMOR", _armor]
 	if hp <= 25:
 		_hp_label.add_theme_color_override("font_color", Color(1.0, 0.25, 0.25))
 	else:
@@ -862,8 +877,8 @@ func _build_buy_menu(root: Control) -> void:
 	_buy_panel.set_anchors_preset(Control.PRESET_CENTER)
 	_buy_panel.offset_left = -330
 	_buy_panel.offset_right = 330
-	_buy_panel.offset_top = -230
-	_buy_panel.offset_bottom = 230
+	_buy_panel.offset_top = -270
+	_buy_panel.offset_bottom = 270
 	var st := StyleBoxFlat.new()
 	st.bg_color = Color(0.04, 0.06, 0.09, 0.94)
 	st.border_color = Color(0.45, 1.0, 0.5, 0.7)

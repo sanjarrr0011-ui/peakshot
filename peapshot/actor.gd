@@ -59,6 +59,8 @@ const PRICES := {
 	W_SCOUT: 1700, W_RIFLE: 2700, W_CARBINE: 3100, W_AWM: 4750,
 }
 const NADE_PRICES := [300, 200, 300]   # HE, flash, smoke
+const KEVLAR_PRICE := 650
+const HELMET_PRICE := 1000             # kevlar + helmet (350 if you already have kevlar)
 const NADE_MAX := [1, 2, 1]
 const START_MONEY := 800
 const MAX_MONEY := 16000
@@ -191,6 +193,9 @@ var net_id := -1            # index shared by host and clients
 var cosmetic := false       # client copy: shots/grenades draw effects but never deal damage
 var nade_sel := 0
 var money := START_MONEY
+var armor := 0               # kevlar points (0-100)
+var helmet := false
+signal dropped_weapon(w: int, mag: int, reserve: int, pos: Vector3)
 var eco_mode := false       # Bomb mode: spawn with knife + pistol and buy the rest
 var keep_loadout := false   # survived the round: keep the guns (ammo refilled)
 var preferred_primary := -1 # what the full kit hands out (no-economy modes)
@@ -241,10 +246,14 @@ func _reset_ammo() -> void:
 	if eco_mode:
 		give(W_GLOCK)
 		nades.assign([0, 0, 0])
+		armor = 0
+		helmet = false
 	else:
 		give(W_DEAGLE)
 		give(preferred_primary if preferred_primary >= 0 else _spawn_weapon())
 		nades.assign(NADE_START)
+		armor = 100
+		helmet = true
 	nade_sel = 0
 	grenades_changed.emit(nades[0], nades[1], nades[2])
 	_sync_ammo()
@@ -312,6 +321,8 @@ func price_of(item: String) -> int:
 		"he": return NADE_PRICES[Nade.HE]
 		"flash": return NADE_PRICES[Nade.FLASH]
 		"smoke": return NADE_PRICES[Nade.SMOKE]
+		"kevlar": return KEVLAR_PRICE
+		"helmet": return HELMET_PRICE if armor < 100 else HELMET_PRICE - KEVLAR_PRICE
 	return int(PRICES.get(int(item), 0))
 
 
@@ -323,6 +334,8 @@ func can_buy(item: String, free: bool = false) -> bool:
 		"he": return nades[Nade.HE] < NADE_MAX[Nade.HE]
 		"flash": return nades[Nade.FLASH] < NADE_MAX[Nade.FLASH]
 		"smoke": return nades[Nade.SMOKE] < NADE_MAX[Nade.SMOKE]
+		"kevlar": return armor < 100
+		"helmet": return armor < 100 or not helmet
 	return not _mag.has(int(item))
 
 
@@ -336,6 +349,10 @@ func buy(item: String, free: bool = false) -> bool:
 		"he": nades[Nade.HE] += 1
 		"flash": nades[Nade.FLASH] += 1
 		"smoke": nades[Nade.SMOKE] += 1
+		"kevlar": armor = 100
+		"helmet":
+			armor = 100
+			helmet = true
 		_:
 			var w := int(item)
 			_commit_ammo()
@@ -355,7 +372,7 @@ func buy(item: String, free: bool = false) -> bool:
 ## Network: everything the player owns, to rebuild it on the other side.
 func loadout_dict() -> Dictionary:
 	return {"weapons": _mag.keys().filter(func(w: int) -> bool: return w != W_KNIFE),
-		"nades": nades.duplicate(), "money": money}
+		"nades": nades.duplicate(), "money": money, "armor": armor, "helmet": helmet}
 
 
 func apply_loadout(d: Dictionary, equip_w: int = -1) -> void:
@@ -369,6 +386,8 @@ func apply_loadout(d: Dictionary, equip_w: int = -1) -> void:
 		_reserve[w] = keep_r.get(w, DEFAULT_RESERVE[w])
 	nades.assign(d.get("nades", [0, 0, 0]))
 	money = int(d.get("money", money))
+	armor = int(d.get("armor", armor))
+	helmet = bool(d.get("helmet", helmet))
 	if equip_w >= 0 and owns(equip_w):
 		weapon = equip_w
 	elif not owns(weapon) or (weapon == W_NADE and not has_nades()):
@@ -376,6 +395,35 @@ func apply_loadout(d: Dictionary, equip_w: int = -1) -> void:
 	reloading = false
 	_sync_ammo()
 	grenades_changed.emit(nades[0], nades[1], nades[2])
+	_emit_weapon()
+
+
+## Death drop / swap: take the primary out of the inventory (with its ammo).
+func drop_primary() -> Dictionary:
+	_commit_ammo()
+	var w := primary()
+	if w < 0:
+		return {}
+	var d := {"w": w, "mag": int(_mag[w]), "res": int(_reserve[w])}
+	_mag.erase(w)
+	_reserve.erase(w)
+	if weapon == w:
+		weapon = best_weapon()
+		_sync_ammo()
+	return d
+
+
+## Picks up a weapon from the floor (keeps the ammo that was left in it).
+func pick_up(w: int, mag: int, res: int) -> void:
+	_commit_ammo()
+	give(w)
+	_mag[w] = mag
+	_reserve[w] = res
+	weapon = w
+	reloading = false
+	set_zoom(0)
+	_sync_ammo()
+	_snd("reload", 0.1, -6.0)
 	_emit_weapon()
 
 
@@ -1151,6 +1199,13 @@ func take_damage(amount: int, is_head: bool, from_pos: Vector3, attacker: Actor 
 	push.y = 0.0
 	last_hit_dir = push.normalized() if push.length() > 0.01 else -global_transform.basis.z
 	_tag_t = TAG_TIME
+	# Kevlar (and a helmet for head shots) soaks part of the hit, as in CS: the
+	# weapon's armour penetration decides how much still reaches your health.
+	if armor > 0 and (not is_head or helmet):
+		var pen := _armor_pen(attacker, last_weapon)
+		var to_health := int(round(float(amount) * pen))
+		armor = maxi(armor - int(round(float(amount - to_health) * 0.5)), 0)
+		amount = maxi(to_health, 1)
 	# Every hit shoves you away from the shooter (big guns shove hard).
 	var shove := clampf(float(amount) * 0.045, 0.4, 4.5)
 	velocity.x += last_hit_dir.x * shove
@@ -1164,6 +1219,14 @@ func take_damage(amount: int, is_head: bool, from_pos: Vector3, attacker: Actor 
 
 func _on_damaged(_is_head: bool, _from_pos: Vector3) -> void:
 	pass
+
+
+func _armor_pen(attacker: Actor, label: String) -> float:
+	if label == "HE":
+		return 0.5
+	if attacker == null:
+		return 1.0   # the bomb ignores armour
+	return float(Stats.get_stats(attacker.weapon).get("armor_pen", 0.8))
 
 
 func _die() -> void:

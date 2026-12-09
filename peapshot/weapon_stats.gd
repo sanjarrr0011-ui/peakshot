@@ -23,7 +23,7 @@ const CARBINE := 8   # "M4": faster, softer, more controllable auto rifle
 
 const TABLE := {
 	AWM: {
-		"name": "AWM", "pen": 1.2, "damage": 115.0, "head_mult": 4.0, "range_mod": 0.99, "range": 400.0,
+		"name": "AWM", "armor_pen": 0.975, "pen": 1.2, "damage": 115.0, "head_mult": 4.0, "range_mod": 0.99, "range": 400.0,
 		"fire_time": 1.45, "pellets": 1,
 		"needs_scope": true, "stand": 0.0, "stand_unscoped": 3.0, "stand_scoped": 0.02, "crouch_mult": 0.9,
 		"move": 3.0, "air": 6.0, "fire_add": 0.0, "fire_max": 0.0, "fire_recover": 1.0,
@@ -31,7 +31,7 @@ const TABLE := {
 		"decay_fire": 8.0, "decay_idle": 8.0, "reset_time": 0.5, "unscope_on_shot": true,
 	},
 	GLOCK: {
-		"name": "GLOCK", "pen": 0.2, "damage": 30.0, "head_mult": 4.0, "range_mod": 0.85, "range": 140.0,
+		"name": "GLOCK", "armor_pen": 0.47, "pen": 0.2, "damage": 30.0, "head_mult": 4.0, "range_mod": 0.85, "range": 140.0,
 		"fire_time": 0.15, "pellets": 1,
 		"needs_scope": false, "stand": 0.25, "stand_unscoped": 0.0, "stand_scoped": 0.0, "crouch_mult": 0.65,
 		"move": 1.6, "air": 3.5, "fire_add": 0.9, "fire_max": 4.0, "fire_recover": 5.0,
@@ -39,7 +39,7 @@ const TABLE := {
 		"decay_fire": 4.0, "decay_idle": 9.0, "reset_time": 0.35, "unscope_on_shot": false,
 	},
 	DEAGLE: {
-		"name": "DEAGLE", "pen": 0.55, "damage": 53.0, "head_mult": 4.0, "range_mod": 0.93, "range": 160.0,
+		"name": "DEAGLE", "armor_pen": 0.93, "pen": 0.55, "damage": 53.0, "head_mult": 4.0, "range_mod": 0.93, "range": 160.0,
 		"fire_time": 0.225, "pellets": 1,
 		"needs_scope": false, "stand": 0.10, "stand_unscoped": 0.0, "stand_scoped": 0.0, "crouch_mult": 0.6,
 		"move": 2.6, "air": 5.0, "fire_add": 2.0, "fire_max": 7.0, "fire_recover": 5.5,
@@ -47,7 +47,7 @@ const TABLE := {
 		"decay_fire": 3.0, "decay_idle": 7.0, "reset_time": 0.45, "unscope_on_shot": false,
 	},
 	SMG: {
-		"name": "SMG", "pen": 0.3, "damage": 26.0, "head_mult": 4.0, "range_mod": 0.87, "range": 100.0,
+		"name": "SMG", "armor_pen": 0.6, "pen": 0.3, "damage": 26.0, "head_mult": 4.0, "range_mod": 0.87, "range": 100.0,
 		"fire_time": 0.075, "pellets": 1,
 		"needs_scope": false, "stand": 0.45, "stand_unscoped": 0.0, "stand_scoped": 0.0, "crouch_mult": 0.6,
 		"move": 1.8, "air": 4.0, "fire_add": 0.16, "fire_max": 2.6, "fire_recover": 4.0,
@@ -55,7 +55,7 @@ const TABLE := {
 		"decay_fire": 1.0, "decay_idle": 7.5, "reset_time": 0.45, "unscope_on_shot": false,
 	},
 	SHOTGUN: {
-		"name": "SHOTGUN", "pen": 0.1, "damage": 20.0, "head_mult": 1.5, "range_mod": 0.72, "range": 35.0,
+		"name": "SHOTGUN", "armor_pen": 0.75, "pen": 0.1, "damage": 20.0, "head_mult": 1.5, "range_mod": 0.72, "range": 35.0,
 		"fire_time": 0.88, "pellets": 8,
 		"needs_scope": false, "stand": 2.6, "stand_unscoped": 0.0, "stand_scoped": 0.0, "crouch_mult": 0.85,
 		"move": 0.6, "air": 1.0, "fire_add": 0.0, "fire_max": 0.0, "fire_recover": 1.0,
@@ -63,7 +63,7 @@ const TABLE := {
 		"decay_fire": 6.0, "decay_idle": 6.0, "reset_time": 0.6, "unscope_on_shot": false,
 	},
 	SCOUT: {
-		"name": "SCOUT", "pen": 0.6, "damage": 88.0, "head_mult": 4.0, "range_mod": 0.99, "range": 350.0,
+		"name": "SCOUT", "armor_pen": 0.85, "pen": 0.6, "damage": 88.0, "head_mult": 4.0, "range_mod": 0.99, "range": 350.0,
 		"fire_time": 1.25, "pellets": 1,
 		"needs_scope": true, "stand": 0.0, "stand_unscoped": 2.0, "stand_scoped": 0.03, "crouch_mult": 0.85,
 		"move": 2.0, "air": 5.0, "fire_add": 0.0, "fire_max": 0.0, "fire_recover": 1.0,
@@ -71,7 +71,7 @@ const TABLE := {
 		"decay_fire": 8.0, "decay_idle": 8.0, "reset_time": 0.5, "unscope_on_shot": true,
 	},
 	RIFLE: {
-		"name": "AK", "pen": 0.75, "damage": 36.0, "head_mult": 4.0, "range_mod": 0.98, "range": 300.0,
+		"name": "AK", "armor_pen": 0.775, "pen": 0.75, "damage": 36.0, "head_mult": 4.0, "range_mod": 0.98, "range": 300.0,
 		"fire_time": 0.1, "pellets": 1,
 		"needs_scope": false, "stand": 0.12, "stand_unscoped": 0.0, "stand_scoped": 0.0, "crouch_mult": 0.75,
 		"move": 7.0, "air": 9.0, "fire_add": 0.09, "fire_max": 1.1, "fire_recover": 3.5,
@@ -80,7 +80,7 @@ const TABLE := {
 		"pattern": "ak", "view_frac": 0.5,
 	},
 	CARBINE: {
-		"name": "M4", "pen": 0.65, "damage": 33.0, "head_mult": 4.0, "range_mod": 0.97, "range": 300.0,
+		"name": "M4", "armor_pen": 0.7, "pen": 0.65, "damage": 33.0, "head_mult": 4.0, "range_mod": 0.97, "range": 300.0,
 		"fire_time": 0.09, "pellets": 1,
 		"needs_scope": false, "stand": 0.10, "stand_unscoped": 0.0, "stand_scoped": 0.0, "crouch_mult": 0.75,
 		"move": 6.0, "air": 8.5, "fire_add": 0.07, "fire_max": 0.9, "fire_recover": 3.8,
@@ -91,7 +91,7 @@ const TABLE := {
 }
 
 const KNIFE_STATS := {
-	"name": "KNIFE", "damage": 40.0, "back_damage": 120.0, "range": 3.6, "fire_time": 0.42,
+	"name": "KNIFE", "armor_pen": 0.85, "damage": 40.0, "back_damage": 120.0, "range": 3.6, "fire_time": 0.42,
 }
 
 

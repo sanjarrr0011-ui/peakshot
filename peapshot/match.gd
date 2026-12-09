@@ -115,6 +115,11 @@ var _deaths := 0
 var _sun: DirectionalLight3D
 var _sky_mat: ProceduralSkyMaterial
 var _route_progress := {}   # Bot -> index of its next lane waypoint (Bomb mode)
+# --- Team tactics (Bomb mode bots) ---
+var _round_t := 0.0         # seconds since the round went live
+var _execute := false       # attackers stacked up and now go onto the site together
+var _hot_site := ""         # site where defenders saw / heard attackers ("" = none)
+var _hot_t := 0.0
 var _buy_t := 0.0           # seconds of buy time left (Bomb mode)
 var _loss_streak := [0, 0]  # consecutive round losses per team (loss bonus)
 var _reset_econ := true     # next round starts from $800 pistols (match start / half time)
@@ -126,6 +131,13 @@ var _net_client := false            # this computer joined someone else's match
 var _by_id := {}                    # net_id -> Actor
 var _snap := {}                     # client: latest game state from the host
 var friends_vs_host := true         # lobby option: friends join the other team
+
+# --- Weapons on the floor (dropped by the dead, picked up by walking over / E) ---
+const DROP_RADIUS := 1.4
+const MAX_DROPS := 12
+var _drops: Array = []              # [{id, w, mag, res, node, t}]
+var _drop_seq := 0
+var _swap_cd := {}                  # Actor -> seconds before it may swap again
 
 
 func _ready() -> void:
@@ -398,6 +410,7 @@ func _return_to_menu() -> void:
 
 func _clear_match() -> void:
 	Actor.Fx.clear()
+	_clear_drops()
 	humans.clear()
 	_by_id.clear()
 	_snap = {}
@@ -563,6 +576,10 @@ func _yaw_towards(from: Vector3, to: Vector3) -> float:
 
 func _begin_round() -> void:
 	Actor.Nade.clear_all()
+	if mode == "Bomb":
+		_clear_drops()
+		if net.is_host:
+			net.event("undrop_all", {})
 	var counts := [0, 0]
 	var a: Vector3 = current_map.get("spawn_a", Vector3(-25.0, 0.1, 0.0))
 	var b: Vector3 = current_map.get("spawn_b", Vector3(25.0, 0.1, 0.0))
@@ -622,6 +639,8 @@ func _process(delta: float) -> void:
 		return
 	if net.is_host and state != State.MENU:
 		net.host_tick(delta)
+	if state == State.PLAYING:
+		_tick_drops(delta)
 	if player != null and is_instance_valid(player) and player.camera != null:
 		hud.set_spread(player.current_spread(), player.camera.fov)
 		_tick_buy(delta)
@@ -872,9 +891,11 @@ func _on_actor_died(who: Actor) -> void:
 				else:
 					score_bot += 1
 			_respawn[who] = RESPAWN_TIME
+			_drop_from(who)
 			if score_player >= TDM_KILLS or score_bot >= TDM_KILLS:
 				_finish_tdm()
 		"Bomb":
+			_drop_from(who)
 			if killer != null and killer != who and killer.team != who.team:
 				killer.add_money(_kill_reward(who.last_weapon))
 			if who == _bomb_carrier and _bomb_state == "carried":
@@ -1055,6 +1076,10 @@ func _setup_bomb_round() -> void:
 	_bomb_timer = BOMB_TIMER
 	_attack_site = "A" if randf() < 0.5 else "B"
 	_route_progress.clear()
+	_round_t = 0.0
+	_execute = false
+	_hot_site = ""
+	_hot_t = 0.0
 	_assign_t = 0.0
 	if _bomb_node != null:
 		_bomb_node.visible = false
@@ -1092,6 +1117,10 @@ func _drop_bomb(pos: Vector3) -> void:
 
 
 func _tick_bomb(delta: float) -> void:
+	_round_t += delta
+	_hot_t = maxf(_hot_t - delta, 0.0)
+	if _hot_t <= 0.0:
+		_hot_site = ""
 	_assign_t -= delta
 	if _assign_t <= 0.0:
 		_assign_t = 0.4
@@ -1320,6 +1349,25 @@ func _assign_bomb_goals() -> void:
 			if d < best:
 				best = d
 				fetcher = b
+	# Stack, then execute: attackers wait at the end of their lane until most of the
+	# team is in place (or 30 s pass / a fight starts), then flash + smoke and go in together.
+	var waiting := 0
+	var laning := 0
+	var fighting := false
+	for i in attackers.size():
+		var b := attackers[i]
+		if b._target_vis:
+			fighting = true
+		if not routes.is_empty() and _bomb_state != "planted" and b != fetcher:
+			laning += 1
+			var route: Array = routes[i % routes.size()]
+			if int(_route_progress.get(b, 0)) >= route.size():
+				waiting += 1
+	var human_attacker := player != null and player.alive and player.team == atk
+	if not _execute and _bomb_state != "planted" and (routes.is_empty() or _round_t > 30.0 or fighting \
+			or (laning > 0 and waiting >= maxi(1, int(ceil(float(laning) * 0.75)))) or human_attacker and _round_t > 18.0):
+		_execute = true
+		_execute_utility(attackers, site_c)
 	for i in attackers.size():
 		var b := attackers[i]
 		var off := Vector3(cos(float(i) * 2.1), 0.0, sin(float(i) * 2.1)) * 2.2
@@ -1330,6 +1378,13 @@ func _assign_bomb_goals() -> void:
 		if b.on_route:
 			b.goal = wp
 			b.goal_action = ""
+			continue
+		if not _execute and _bomb_state != "planted" and b != fetcher and not routes.is_empty():
+			# Lane walked: hold the stack point, watching the site, until the team is ready.
+			var route2: Array = routes[i % routes.size()]
+			b.goal = route2[route2.size() - 1]
+			b.goal_action = "hold"
+			b.goal_look = site_c + Vector3.UP * 1.5
 			continue
 		if _bomb_state == "planted":
 			b.goal = _bomb_pos + off
@@ -1344,7 +1399,24 @@ func _assign_bomb_goals() -> void:
 			b.goal = site_c + off
 			b.goal_action = "hold"
 
-	# Defenders.
+	# Defenders: who saw or heard attackers near a site? That site is "hot" for 20 s.
+	var sa0 := _site_pos("A")
+	var sb0 := _site_pos("B")
+	var threat_at_bomb := false
+	for b: Bot in defenders:
+		var seen := Vector3.INF
+		if b._target_vis and b.target != null:
+			seen = b.target.global_position
+		elif b._last_known != Vector3.INF and b._last_known_t < 1.5:
+			seen = b._last_known
+		if seen == Vector3.INF:
+			continue
+		if _bomb_state == "planted" and seen.distance_to(_bomb_pos) < 28.0:
+			threat_at_bomb = true
+		for s: String in ["A", "B"]:
+			if seen.distance_to(sa0 if s == "A" else sb0) < 24.0:
+				_hot_site = s
+				_hot_t = 20.0
 	var defuser: Bot = null
 	if _bomb_state == "planted":
 		var best := INF
@@ -1358,8 +1430,13 @@ func _assign_bomb_goals() -> void:
 		b.goal_look = a + Vector3.UP * 1.5
 		if _bomb_state == "planted":
 			if b == defuser:
-				b.goal = _bomb_pos
-				b.goal_action = "defuse"
+				# Only start the defuse when nobody is shooting at the bomb, unless time is short.
+				if threat_at_bomb and _bomb_timer > 9.0:
+					b.goal = _bomb_pos + Vector3(1.5, 0.0, 1.5)
+					b.goal_action = "hold"
+				else:
+					b.goal = _bomb_pos
+					b.goal_action = "defuse"
 			else:
 				b.goal = _bomb_pos + Vector3(2.0, 0.0, 2.0 * float(i - 1))
 				b.goal_action = "hold"
@@ -1370,6 +1447,20 @@ func _assign_bomb_goals() -> void:
 			var spots: Array = current_map.get("defend_spots", [sa, sb, mid + Vector3(6.0, 0.0, 0.0), sa + Vector3(3.0, 0.0, -2.0 * signf(sa.z)), sb + Vector3(3.0, 0.0, -2.0 * signf(sb.z))])
 			b.goal = spots[i % spots.size()]
 			b.goal_action = "hold"
+	# Rotations: when a site is hot, up to two defenders from elsewhere (mid first)
+	# run over to help; one anchor always stays on the other site.
+	if _hot_site != "" and _bomb_state != "planted":
+		var hot := sa0 if _hot_site == "A" else sb0
+		var helpers: Array[Bot] = []
+		for b: Bot in defenders:
+			if b.goal.distance_to(hot) > 14.0:
+				helpers.append(b)
+		helpers.sort_custom(func(x: Bot, y: Bot) -> bool:
+			return x.global_position.distance_to(hot) < y.global_position.distance_to(hot))
+		var slots := [Vector3(3.0, 0.0, 2.5), Vector3(-3.0, 0.0, -2.5)]
+		for k in mini(2, helpers.size() - 1 if helpers.size() > 1 else helpers.size()):
+			helpers[k].goal = hot + slots[k]
+			helpers[k].goal_action = "hold"
 
 
 # --- Online play ---------------------------------------------------------------------
@@ -1507,7 +1598,7 @@ func net_snapshot() -> Dictionary:
 		var pitch := 0.0
 		if a.camera != null:
 			pitch = a.camera.rotation.x
-		bodies.append([a.net_id, a.global_position, a.rotation.y, pitch, a.velocity, flags, a.weapon, a.hp, a.money])
+		bodies.append([a.net_id, a.global_position, a.rotation.y, pitch, a.velocity, flags, a.weapon, a.hp, a.money, a.armor, a.helmet])
 	return {
 		"b": bodies, "st": state, "sp": score_player, "sb": score_bot, "rn": _round_num, "clk": _clock,
 		"bs": _bomb_state, "bp": _bomb_pos, "bsite": _bomb_site, "bt": _bomb_timer,
@@ -1607,6 +1698,8 @@ func net_apply_snapshot(data: Dictionary) -> void:
 				player.set_frozen(bool(flags & 4))
 			player.busy = bool(flags & 8)
 			player.money = int(e[8])
+			player.armor = int(e[9])
+			player.helmet = bool(e[10])
 			if player.alive and int(e[7]) != player.hp and int(e[7]) > 0:
 				player.hp = int(e[7])
 				player.health_changed.emit(player.hp, Actor.MAX_HP)
@@ -1657,6 +1750,14 @@ func net_on_event(kind: String, d: Dictionary) -> void:
 					player._on_damaged(bool(d["head"]), player.global_position - (d["dir"] as Vector3) * 5.0)
 		"loadout":
 			player.apply_loadout(d["lo"], int(d["w"]))
+		"drop":
+			_spawn_drop(int(d["w"]), 0, 0, d["pos"], int(d["id"]))
+		"undrop":
+			for dd: Dictionary in _drops.duplicate():
+				if int(dd["id"]) == int(d["id"]):
+					_remove_drop(dd)
+		"undrop_all":
+			_clear_drops()
 		"center":
 			var t: String = d["text"]
 			if player != null and player.team == 1:
@@ -1766,6 +1867,124 @@ func _client_process(delta: float) -> void:
 	hud.set_mouse_hint(Input.mouse_mode != Input.MOUSE_MODE_CAPTURED and not hud.is_buy_open() and not _pause_layer.visible)
 
 
+# --- Weapons on the floor -----------------------------------------------------------
+
+func _drop_from(who: Actor) -> void:
+	var d := who.drop_primary()
+	if not d.is_empty():
+		_spawn_drop(int(d["w"]), int(d["mag"]), int(d["res"]), who.global_position)
+
+
+func _spawn_drop(w: int, mag: int, res: int, pos: Vector3, id: int = -1) -> void:
+	if id < 0:
+		_drop_seq += 1
+		id = _drop_seq
+	var node := Node3D.new()
+	node.add_to_group("drops")
+	node.set_meta("w", w)
+	world.add_child(node)
+	node.global_position = Vector3(pos.x, pos.y + 0.12, pos.z)
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.08, 0.08, 0.09)
+	mat.metallic = 0.5
+	mat.roughness = 0.4
+	mat.emission_enabled = true
+	mat.emission = Color(1.0, 0.75, 0.3)
+	mat.emission_energy_multiplier = 0.25
+	var gun := MeshInstance3D.new()
+	var bm := BoxMesh.new()
+	bm.size = Vector3(0.11, 0.12, 0.95)
+	gun.mesh = bm
+	gun.material_override = mat
+	gun.rotation.z = PI * 0.5
+	node.add_child(gun)
+	var mag_mi := MeshInstance3D.new()
+	var mm := BoxMesh.new()
+	mm.size = Vector3(0.09, 0.22, 0.12)
+	mag_mi.mesh = mm
+	mag_mi.material_override = mat
+	mag_mi.position = Vector3(0.12, 0.0, 0.05)
+	node.add_child(mag_mi)
+	var tag := Label3D.new()
+	tag.text = Actor.Stats.get_stats(w).get("name", "?")
+	tag.font_size = 40
+	tag.pixel_size = 0.004
+	tag.outline_size = 10
+	tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	tag.modulate = Color(1.0, 0.85, 0.5)
+	tag.position = Vector3(0.0, 0.45, 0.0)
+	node.add_child(tag)
+	var tw := node.create_tween().set_loops()
+	tw.tween_property(node, "rotation:y", TAU, 3.0).from(0.0)
+	_drops.append({"id": id, "w": w, "mag": mag, "res": res, "node": node, "t": 0.0})
+	while _drops.size() > MAX_DROPS:
+		_remove_drop(_drops[0])
+	if net.is_host:
+		net.event("drop", {"id": id, "w": w, "pos": pos})
+
+
+func _remove_drop(d: Dictionary) -> void:
+	_drops.erase(d)
+	if is_instance_valid(d["node"]):
+		(d["node"] as Node).queue_free()
+	if net.is_host:
+		net.event("undrop", {"id": d["id"]})
+
+
+func _clear_drops() -> void:
+	for d: Dictionary in _drops:
+		if is_instance_valid(d["node"]):
+			(d["node"] as Node).queue_free()
+	_drops.clear()
+	_swap_cd.clear()
+
+
+## Host / offline: walk over a gun with no primary = take it; hold E next to one = swap.
+func _tick_drops(delta: float) -> void:
+	if _net_client:
+		return
+	for a: Actor in _swap_cd.keys():
+		_swap_cd[a] = float(_swap_cd[a]) - delta
+	for d: Dictionary in _drops.duplicate():
+		d["t"] = float(d["t"]) + delta
+		if mode == "Team DM" and float(d["t"]) > 40.0:
+			_remove_drop(d)
+			continue
+		var node: Node3D = d["node"]
+		for a: Actor in actors:
+			if not a.alive or a.frozen:
+				continue
+			var off := a.global_position - node.global_position
+			if Vector2(off.x, off.z).length() > DROP_RADIUS or absf(off.y) > 1.6:
+				continue
+			var swap := a.primary() >= 0 and a.wants_use() and float(_swap_cd.get(a, 0.0)) <= 0.0 \
+				and not (a == _bomb_carrier and _site_at(a.global_position) != "")
+			if a.primary() >= 0 and not swap:
+				continue
+			_remove_drop(d)
+			if swap:
+				var old := a.drop_primary()
+				_spawn_drop(int(old["w"]), int(old["mag"]), int(old["res"]), a.global_position + a.global_transform.basis.z * 0.6)
+				_swap_cd[a] = 0.8
+			a.pick_up(int(d["w"]), int(d["mag"]), int(d["res"]))
+			if a is RemoteActor:
+				net.event("loadout", {"lo": a.loadout_dict(), "w": a.weapon}, 0, (a as RemoteActor).peer_id)
+			break
+
+
+## "Press E to take the AK" when you stand on a gun and already carry one.
+func _drop_hint() -> String:
+	if player == null or not player.alive or player.primary() < 0:
+		return ""
+	for d: Dictionary in _drops:
+		var node: Node3D = d["node"]
+		if is_instance_valid(node):
+			var off := player.global_position - node.global_position
+			if Vector2(off.x, off.z).length() <= DROP_RADIUS:
+				return "HOLD [E] TO SWAP FOR %s" % Actor.Stats.get_stats(int(d["w"])).get("name", "?")
+	return ""
+
+
 # --- Buying ----------------------------------------------------------------------
 
 func _kill_reward(weapon_label: String) -> int:
@@ -1832,12 +2051,16 @@ func _tick_buy(delta: float) -> void:
 			toggle_buy_menu()
 		else:
 			_refresh_buy()
+	var drop_hint := _drop_hint()
 	if mode == "Bomb" and can:
 		hud.set_buy_hint("BUY TIME  %d s   ·   press B" % ceili(_buy_t))
 	elif mode != "Bomb" and can and state == State.COUNTDOWN:
 		hud.set_buy_hint("press B to pick your weapons")
+	elif drop_hint != "":
+		hud.set_buy_hint(drop_hint)
 	else:
 		hud.set_buy_hint("")
+	hud.set_armor(player.armor, player.helmet)
 	# CS slot bar + money.
 	var p := player
 	var nade_name: String = Actor.Nade.NAMES[p.nade_sel] if p.has_nades() else ""
@@ -1850,6 +2073,23 @@ func _tick_buy(delta: float) -> void:
 	elif Actor.SECONDARIES.has(p.weapon):
 		active = 1
 	hud.set_loadout(names, active, p.money, mode == "Bomb")
+
+
+## Execute: two attackers flash the site, one smokes off the defenders' side.
+func _execute_utility(attackers: Array[Bot], site_c: Vector3) -> void:
+	var def_spawn: Vector3 = current_map.get("spawn_b" if _team_on_side_a(_attack_team()) else "spawn_a", Vector3.ZERO)
+	var ct_side := (def_spawn - site_c)
+	ct_side.y = 0.0
+	var smoke_at := site_c + ct_side.normalized() * 7.0 + Vector3.UP * 0.2
+	var flashes := 0
+	var smoked := false
+	for b: Bot in attackers:
+		if b.global_position.distance_to(site_c) > 30.0:
+			continue
+		if not smoked and b.nades[Actor.Nade.SMOKE] > 0 and b.throw_grenade(Actor.Nade.SMOKE, smoke_at, true):
+			smoked = true
+		elif flashes < 2 and b.nades[Actor.Nade.FLASH] > 0 and b.throw_grenade(Actor.Nade.FLASH, site_c + Vector3.UP * 2.0, true):
+			flashes += 1
 
 
 ## Next lane waypoint for attacker number `i`, or INF once the lane is walked.

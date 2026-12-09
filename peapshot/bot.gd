@@ -66,6 +66,8 @@ var _strafe_timer := 0.0
 var _hop_cd := 0.0
 var _bhop_held := false
 var _nade_cd := 0.0
+var _cover_pt := Vector3.INF
+var _cover_t := 0.0
 
 # --- Navigation ---
 var _path := PackedVector3Array()
@@ -293,9 +295,15 @@ func _spawn_weapon() -> int:
 ## something cheaper sometimes, otherwise save (eco) with the pistol.
 func auto_buy() -> void:
 	var fav := _favorite if PRIMARIES.has(_favorite) else (W_RIFLE if randf() < 0.5 else W_CARBINE)
+	# Pistol round: most players take kevlar instead of a better pistol.
+	if primary() < 0 and money <= 1000 and armor == 0 and randf() < 0.55:
+		buy("kevlar")
 	if primary() < 0:
 		var fav_price := int(PRICES[fav])
-		if money >= fav_price + 400:
+		if money >= fav_price + 1000:
+			buy(str(fav))
+			buy("helmet")
+		elif money >= fav_price + 400:
 			buy(str(fav))
 		elif money >= 3100 and money < fav_price + 400:
 			buy(str(W_RIFLE if randf() < 0.6 else W_SMG))
@@ -307,6 +315,11 @@ func auto_buy() -> void:
 		buy(str(W_DEAGLE))
 	elif primary() < 0 and money >= 700 and randf() < 0.5:
 		buy(str(W_DEAGLE))
+	# Armour before grenades: kevlar keeps you alive, utility is a bonus.
+	if primary() >= 0 and (armor < 100 or not helmet) and money >= 1000:
+		buy("helmet")
+	elif primary() >= 0 and armor < 100 and money >= 650:
+		buy("kevlar")
 	# Grenades with what is left (keep a little for next round).
 	for item: String in ["flash", "smoke", "he", "flash"]:
 		if money >= 900 or (primary() >= 0 and money >= 300):
@@ -610,8 +623,15 @@ func _combat(delta: float) -> Vector3:
 
 	var wish := Vector3.ZERO
 	if reloading or (ammo <= 0 and weapon != W_KNIFE) or (hp <= 30 and dist > 8.0 and _burst_pause > 0.0):
-		# Back off while reloading / hurt, strafing to dodge.
-		wish = (-to_p + side * _strafe * 0.6).normalized()
+		# Reloading / hurt: get out of sight behind something, else back off strafing.
+		_cover_t -= delta
+		if _cover_t <= 0.0:
+			_cover_t = 0.8
+			_cover_pt = _cover_from(target)
+		if _cover_pt != Vector3.INF and _flat_dist(global_position, _cover_pt) > 0.6:
+			wish = _nav_dir(_cover_pt, delta)
+		else:
+			wish = (-to_p + side * _strafe * 0.6).normalized()
 	elif weapon == W_KNIFE or weapon == W_SHOTGUN:
 		wish = (to_p + side * _strafe * 0.45).normalized()
 	elif precise or (auto and dist > 9.0):
@@ -748,11 +768,14 @@ func _roam(delta: float) -> Vector3:
 	var objective := goal_action == "plant" or goal_action == "defuse"
 	var remembered := _last_known != Vector3.INF and _last_known_t < MEMORY_TIME
 	var dest := Vector3.INF
+	var drop := _nearest_drop() if primary() < 0 and not objective else Vector3.INF
 	# Lane discipline: on the way to a site, do not run off after distant noises (that
 	# is how everyone ended up dying in mid); only react to enemies close by.
 	var distracted := remembered and not (on_route and _flat_dist(global_position, _last_known) > 14.0)
 	if distracted and not holding and not objective:
 		dest = _last_known
+	elif drop != Vector3.INF:
+		dest = drop   # a dead player's rifle beats our pistol
 	elif goal != Vector3.INF:
 		dest = goal
 	else:
@@ -779,7 +802,9 @@ func _roam(delta: float) -> Vector3:
 	# Where to face: remembered danger, else the way we walk, pre-aimed at head height.
 	if look == Vector3.INF:
 		if wish.length_squared() > 0.01:
-			look = global_position + wish * 10.0 + Vector3.UP * 1.5
+			# Pre-aim: look a few metres further along the path, so corners are
+			# cleared with the crosshair already at head height.
+			look = _path_ahead(7.0) + Vector3.UP * 1.5
 		elif goal_look != Vector3.INF:
 			look = goal_look
 	if look != Vector3.INF:
@@ -796,6 +821,54 @@ func _roam(delta: float) -> Vector3:
 	else:
 		_jump = _bhop_held
 	return wish
+
+
+## Nearest gun on the floor within 25 m (only wanted when we have no primary).
+func _nearest_drop() -> Vector3:
+	var best := Vector3.INF
+	var bd := 25.0
+	for n: Node in get_tree().get_nodes_in_group("drops"):
+		var d := _flat_dist(global_position, (n as Node3D).global_position)
+		if d < bd:
+			bd = d
+			best = (n as Node3D).global_position
+	return best
+
+
+## A point `dist` metres ahead along the current nav path (falls back to straight ahead).
+func _path_ahead(dist: float) -> Vector3:
+	if _path.is_empty() or _path_idx >= _path.size():
+		return global_position + velocity.normalized() * dist if velocity.length() > 0.5 else global_position - global_transform.basis.z * dist
+	var left := dist
+	var prev := global_position
+	for i in range(_path_idx, _path.size()):
+		var seg := _path[i] - prev
+		seg.y = 0.0
+		if seg.length() >= left:
+			return prev + seg.normalized() * left
+		left -= seg.length()
+		prev = _path[i]
+	return prev
+
+
+## Somewhere close that the target cannot see (to reload / heal behind), or INF.
+func _cover_from(enemy: Actor) -> Vector3:
+	if enemy == null:
+		return Vector3.INF
+	var eye := enemy.global_position + Vector3.UP * 1.5
+	var away := global_position - enemy.global_position
+	away.y = 0.0
+	var base_ang := atan2(away.x, away.z)
+	for i in 10:
+		var ang := base_ang + (float(i % 5) - 2.0) * 0.5 + (PI if i >= 5 else 0.0) * 0.0
+		var dist := 3.0 if i < 5 else 6.0
+		var p := global_position + Vector3(sin(ang), 0.0, cos(ang)) * dist
+		# Reachable in a straight line, and hidden from the enemy's eyes.
+		if _blocked(global_position + Vector3.UP * 0.9, p + Vector3.UP * 0.9):
+			continue
+		if not _clear_line(eye, p + Vector3.UP * 1.3):
+			return p
+	return Vector3.INF
 
 
 ## With no objective (Duel / Team DM) bots hunt the nearest enemy's rough area.
