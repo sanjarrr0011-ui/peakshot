@@ -6,7 +6,7 @@ signal start_requested(map_name: String)
 signal again_requested
 signal menu_requested
 
-const MAPS := ["Bazaar", "Harbor"]
+const MAPS := ["Bazaar", "Harbor", "Outpost"]
 const W := 1280.0
 const BG := Color(0.06, 0.08, 0.13, 0.94)
 const EDGE := Color(0.18, 0.25, 0.36)
@@ -361,8 +361,8 @@ func _build_play_page() -> void:
 		var m: Dictionary = MapData.get_map(map_name)
 		var card := Button.new()
 		card.text = map_name
-		card.position = Vector2(40, 34 + i * 150)
-		card.size = Vector2(470, 138)
+		card.position = Vector2(40, 34 + i * 100)
+		card.size = Vector2(470, 92)
 		card.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		card.add_theme_font_size_override("font_size", 26)
 		card.focus_mode = Control.FOCUS_NONE
@@ -370,12 +370,12 @@ func _build_play_page() -> void:
 		page.add_child(card)
 		_map_cards[map_name] = card
 		var thumb := Control.new()
-		thumb.position = Vector2(10, 10)
-		thumb.size = Vector2(118, 118)
+		thumb.position = Vector2(8, 8)
+		thumb.size = Vector2(76, 76)
 		thumb.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		thumb.draw.connect(func() -> void: _draw_minimap(thumb, map_name, false))
 		card.add_child(thumb)
-		var blurb := _label(card, Vector2(140, 50), Vector2(322, 80), str(m.get("description", "")), 14, DIM)
+		var blurb := _label(card, Vector2(96, 40), Vector2(366, 48), str(m.get("description", "")), 14, DIM)
 		blurb.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		blurb.vertical_alignment = VERTICAL_ALIGNMENT_TOP
 

@@ -8,13 +8,15 @@ extends RefCounted
 
 
 static func list() -> Array[String]:
-	return ["Bazaar", "Harbor"]
+	return ["Bazaar", "Harbor", "Outpost"]
 
 
 static func get_map(map_name: String) -> Dictionary:
 	match map_name:
 		"Harbor":
 			return _harbor()
+		"Outpost":
+			return _outpost()
 		_:
 			return _bazaar()
 
@@ -67,6 +69,7 @@ static func _ramp(start: Vector3, top: Vector3, width: float, color: Color) -> D
 ##   K  shipping container (6 m long)  D  door frame across an east-west corridor
 ##   w / v  wooden plank wall along x / along z (rifles shoot through it)
 const CELL := 4.0
+const PLATFORM_H := 2.2
 
 const GRID_BAZAAR: Array[String] = [
 	"##############################",
@@ -134,6 +137,40 @@ const GRID_HARBOR: Array[String] = [
 ]
 
 
+const GRID_OUTPOST: Array[String] = [
+	"##############################",
+	"##############################",
+	"##############################",
+	"##........D...x...EHHHHHHH####",
+	"##....x...D.......EHHHHHHH####",
+	"##..###############HHHHHxH####",
+	"##..###############HHxHHHH####",
+	"##..###############HHHXHHH####",
+	"##..#############HHHHHHHHH####",
+	"##..#############H######NN####",
+	"##..#############H######...###",
+	"##..####..#######H######...###",
+	"#TTTTT..x.#######H#######CCCC#",
+	"#TTTTT....EHHHHHHH#######CCCC#",
+	"#TTTTT##.............#...CCCC#",
+	"#TTTTT##.....x.......D...CCCC#",
+	"#TTTTT##.............D.x.CCCC#",
+	"#TTTTT#########..########CCCC#",
+	"##..###########..########..###",
+	"##..###########..########..###",
+	"##..###########..########..###",
+	"##..###########...bbbbbbxb####",
+	"##..#############.bbXbbbbb####",
+	"##..##############bbbbSbbb####",
+	"##..##############bbbbHHbb####",
+	"##.......D........bbbbHHbb####",
+	"##....x..D........bXbxbbbb####",
+	"##.......D........bbbbbbXb####",
+	"##############################",
+	"##############################",
+]
+
+
 static func _cc(rows: int, r: int, c: int) -> Vector3:
 	var half := rows * CELL * 0.5
 	return Vector3(-half + CELL * c + CELL * 0.5, 0.0, half - CELL * r - CELL * 0.5)
@@ -174,6 +211,17 @@ static func _grid_map(grid: Array[String], th: Dictionary) -> Dictionary:
 				continue
 			var p := _cc(rows, r, c)
 			match ch:
+				"H":
+					# Raised deck: walk on top (2.2 m), reach it by the ramps.
+					var deck := _block(p.x, p.z, CELL, PLATFORM_H, CELL, th.get("platform", walls[0]))
+					deck["mat"] = "metal"
+					boxes.append(deck)
+				"N", "S", "E", "W":
+					# Ramp rising toward that side (north = +z, east = +x), up to the deck height.
+					var dir: Vector3 = {"N": Vector3(0, 0, 1), "S": Vector3(0, 0, -1), "E": Vector3(1, 0, 0), "W": Vector3(-1, 0, 0)}[ch]
+					var ramp := _ramp(p - dir * CELL * 0.5, p + dir * CELL * 0.5 + Vector3.UP * PLATFORM_H, CELL, th.get("platform", walls[0]))
+					ramp["mat"] = "metal"
+					boxes.append(ramp)
 				"x":
 					props.append(_prop("crate", p, float((r + c) % 4) * 0.2, Vector3(1.6, 1.4, 1.6)))
 				"X":
@@ -205,7 +253,7 @@ static func _grid_map(grid: Array[String], th: Dictionary) -> Dictionary:
 			# Clutter against walls: barrels, sandbags, tyres, boxes... Lanes stay >= 2.5 m wide.
 			if (ch == "." or ch == "a" or ch == "b") and (r * 31 + c * 17) % 7 == 0:
 				var wall_dir := _wall_side(grid, r, c)
-				if wall_dir != Vector3.ZERO:
+				if wall_dir != Vector3.ZERO and not _near_ramp(grid, r, c):
 					var kinds := ["barrel", "sandbags", "tires", "boxes", "gas_tank", "barrel", "pallet", "planks"]
 					var kind: String = kinds[(r * 13 + c * 7) % kinds.size()]
 					var yaw := 0.0 if absf(wall_dir.z) > 0.5 else PI * 0.5
@@ -264,6 +312,16 @@ static func _prop(kind: String, pos: Vector3, yaw: float, size: Vector3) -> Dict
 	}
 
 
+## True if a ramp or a deck touches cell (r, c): keep those approaches clear.
+static func _near_ramp(grid: Array[String], r: int, c: int) -> bool:
+	for d: Vector2i in [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]:
+		var rr := r + d.x
+		var cc := c + d.y
+		if rr >= 0 and rr < grid.size() and cc >= 0 and cc < grid[rr].length() and "HNSEW".contains(grid[rr][cc]):
+			return true
+	return false
+
+
 ## Direction (unit, flat) of a building next to cell (r, c), or ZERO if none.
 static func _wall_side(grid: Array[String], r: int, c: int) -> Vector3:
 	for d: Array in [[-1, 0, Vector3(0, 0, 1)], [1, 0, Vector3(0, 0, -1)], [0, -1, Vector3(-1, 0, 0)], [0, 1, Vector3(1, 0, 0)]]:
@@ -317,5 +375,30 @@ static func _harbor() -> Dictionary:
 	m["routes"] = {
 		"A": [[Vector3(-46.0, 0.0, 42.0), Vector3(-10.0, 0.0, 42.0)], [Vector3(-46.0, 0.0, 42.0), Vector3(-10.0, 0.0, 42.0)], [Vector3(-18.0, 0.0, 2.0), Vector3(-10.0, 0.0, 18.0)]],
 		"B": [[Vector3(-46.0, 0.0, -46.0), Vector3(2.0, 0.0, -46.0)], [Vector3(-46.0, 0.0, -46.0), Vector3(2.0, 0.0, -46.0)], [Vector3(-18.0, 0.0, -6.0), Vector3(-18.0, 0.0, -26.0), Vector3(2.0, 0.0, -26.0)]],
+	}
+	return m
+
+
+static func _outpost() -> Dictionary:
+	var m := _grid_map(GRID_OUTPOST, {
+		"walls": [Color(0.80, 0.82, 0.85), Color(0.70, 0.73, 0.77), Color(0.62, 0.66, 0.70)],
+		"trim": Color(0.92, 0.94, 0.96), "tile": Color(0.20, 0.70, 0.85), "wood": Color(0.42, 0.33, 0.24),
+		"floor": Color(0.78, 0.80, 0.84), "accent": Color(0.55, 0.85, 1.0), "site_a": Color(0.70, 0.72, 0.78),
+		"site_b": Color(0.62, 0.66, 0.72), "platform": Color(0.55, 0.58, 0.62),
+		"containers": [Color(0.35, 0.40, 0.30), Color(0.55, 0.20, 0.16)],
+		"textures": {"wall": "Concrete034", "floor": "Asphalt025C", "wood": "Wood099", "metal": "CorrugatedSteel005"},
+		"sun": Color(0.92, 0.96, 1.0), "sky": Color(0.62, 0.72, 0.84),
+	})
+	m["name"] = "Outpost"
+	m["description"] = "Snowy outpost with height: A sits on a raised deck, a catwalk over mid leads to it, B has a platform."
+	m["spawn_a"] = Vector3(-46.0, 0.1, 0.0)
+	m["spawn_b"] = Vector3(48.0, 0.1, 0.0)
+	m["site_a"] = Vector3(30.0, 2.2, 38.0)
+	m["site_b"] = Vector3(22.0, 0.0, -34.0)
+	m["mid"] = Vector3(2.0, 0.0, -2.0)
+	m["defend_spots"] = [Vector3(34.0, 2.2, 34.0), Vector3(22.0, 0.0, -34.0), Vector3(34.0, 0.0, -2.0), Vector3(22.0, 2.2, 42.0), Vector3(30.0, 2.2, -38.0)]
+	m["routes"] = {
+		"A": [[Vector3(-46.0, 0.0, 46.0), Vector3(2.0, 0.0, 46.0)], [Vector3(-46.0, 0.0, 46.0), Vector3(2.0, 0.0, 46.0)], [Vector3(-22.0, 0.0, 6.0), Vector3(-2.0, 2.2, 6.0), Vector3(10.0, 2.2, 18.0)]],
+		"B": [[Vector3(-46.0, 0.0, -46.0), Vector3(-2.0, 0.0, -46.0)], [Vector3(-46.0, 0.0, -46.0), Vector3(-2.0, 0.0, -46.0)], [Vector3(-26.0, 0.0, 10.0), Vector3(2.0, 0.0, -2.0), Vector3(2.0, 0.0, -22.0)]],
 	}
 	return m

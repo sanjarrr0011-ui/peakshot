@@ -357,6 +357,38 @@ func _draw_radar() -> void:
 
 
 ## rows: [{name, kills, deaths, team, alive, me, extra}], sorted by the caller.
+var _radio_panel: PanelContainer
+const RADIO := ["Go go go!", "Need backup!", "Enemy spotted there!", "Fall back to me!", "Hold this position!"]
+
+
+func is_radio_open() -> bool:
+	return _radio_panel != null and _radio_panel.visible
+
+
+func show_radio(on: bool) -> void:
+	if _radio_panel == null:
+		_radio_panel = PanelContainer.new()
+		_radio_panel.position = Vector2(24, 250)
+		_radio_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var st := StyleBoxFlat.new()
+		st.bg_color = Color(0.02, 0.03, 0.06, 0.85)
+		st.border_color = Color(0.45, 1.0, 0.5, 0.7)
+		st.set_border_width_all(1)
+		st.set_corner_radius_all(6)
+		st.set_content_margin_all(12)
+		_radio_panel.add_theme_stylebox_override("panel", st)
+		var l := Label.new()
+		var lines := ["RADIO  (Z to close)"]
+		for i in RADIO.size():
+			lines.append("%d.  %s" % [i + 1, RADIO[i]])
+		l.text = "\n".join(lines)
+		l.add_theme_font_size_override("font_size", 17)
+		l.add_theme_color_override("font_color", Color(0.75, 1.0, 0.8))
+		_radio_panel.add_child(l)
+		get_child(0).add_child(_radio_panel)
+	_radio_panel.visible = on
+
+
 var _chat_box: VBoxContainer
 
 

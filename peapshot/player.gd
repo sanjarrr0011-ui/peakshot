@@ -422,6 +422,20 @@ func _input(event: InputEvent) -> void:
 			elif mb.button_index == MOUSE_BUTTON_WHEEL_UP:
 				_cycle_slot(-1)
 
+	# Radio: Z opens it, then 1-5 sends a command (and does not switch weapons).
+	if event is InputEventKey and event.pressed and not event.echo:
+		var root := get_tree().current_scene
+		var hud_node: Node = root.get_node_or_null("HUD") if root != null else null
+		var kc: int = (event as InputEventKey).physical_keycode
+		if kc == KEY_Z and hud_node != null:
+			hud_node.show_radio(not hud_node.is_radio_open())
+			return
+		if hud_node != null and hud_node.is_radio_open():
+			if kc >= KEY_1 and kc <= KEY_5:
+				hud_node.show_radio(false)
+				if root.has_method("radio"):
+					root.radio(kc - KEY_1, self)
+			return
 	# CS slots: 1 primary, 2 pistol, 3 knife, 4 grenades (press again to switch grenade).
 	if event is InputEventKey and event.pressed and not event.echo:
 		match event.physical_keycode:

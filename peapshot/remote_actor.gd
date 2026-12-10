@@ -1,12 +1,12 @@
 class_name RemoteActor
 extends Bot
 ## A body driven by the network instead of AI (same model, animations and hitboxes as a bot).
-##   role "proxy":  on the HOST, stands in for a player on another computer. It follows the
+##   net_role "proxy":  on the HOST, stands in for a player on another computer. It follows the
 ##                  position / aim that player reports, takes real damage and buys real guns.
-##   role "puppet": on a CLIENT, shows somebody else (a bot, the host or another player).
+##   net_role "puppet": on a CLIENT, shows somebody else (a bot, the host or another player).
 ##                  It follows the host's snapshots and never takes damage itself.
 
-var role := "puppet"
+var net_role := "puppet"
 var peer_id := 0              # proxy: the ENet peer that controls it
 var net_disconnected := false
 
@@ -27,7 +27,7 @@ func net_state(pos: Vector3, yaw: float, pitch: float, vel: Vector3, crouch: boo
 	_net_vel = vel
 	_net_crouch = crouch
 	_net_use = use
-	if w != weapon and w >= 0 and (role == "puppet" or owns(w)):
+	if w != weapon and w >= 0 and (net_role == "puppet" or owns(w)):
 		_commit_ammo()
 		weapon = w
 		_sync_ammo()
@@ -43,13 +43,13 @@ func _physics_process(delta: float) -> void:
 	_since_shot += delta
 	if not alive:
 		return
-	if frozen and role == "proxy":
+	if frozen and net_role == "proxy":
 		# Round start: the host decides where everyone stands.
 		_net_pos = global_position
 	elif _has_state:
 		# Proxies snap (the owner already moved smoothly); puppets glide between snapshots.
-		var k := 1.0 if role == "proxy" else clampf(delta * 14.0, 0.0, 1.0)
-		global_position = global_position.lerp(_net_pos + _net_vel * (0.0 if role == "proxy" else 0.05), k)
+		var k := 1.0 if net_role == "proxy" else clampf(delta * 14.0, 0.0, 1.0)
+		global_position = global_position.lerp(_net_pos + _net_vel * (0.0 if net_role == "proxy" else 0.05), k)
 		rotation.y = lerp_angle(rotation.y, _net_yaw, clampf(delta * 20.0, 0.0, 1.0))
 	velocity = _net_vel
 	is_crouching = _net_crouch
@@ -77,7 +77,7 @@ func get_aim_origin() -> Vector3:
 
 
 func _want_use() -> bool:
-	return _net_use and role == "proxy"
+	return _net_use and net_role == "proxy"
 
 
 ## Proxy: the remote player fired. The host traces the bullets itself, so damage is fair.
@@ -132,7 +132,7 @@ func remote_throw(kind: int, origin: Vector3, vel: Vector3) -> void:
 
 
 func take_damage(amount: int, is_head: bool, from_pos: Vector3, attacker: Actor = null, weapon_label: String = "") -> void:
-	if role == "puppet":
+	if net_role == "puppet":
 		return  # the host owns everybody's health; snapshots carry it
 	super.take_damage(amount, is_head, from_pos, attacker, weapon_label)
 

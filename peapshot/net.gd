@@ -218,6 +218,12 @@ func c_throw(kind: int, origin: Vector3, vel: Vector3) -> void:
 
 
 @rpc("any_peer", "reliable")
+func c_radio(cmd: int, look_at: Vector3) -> void:
+	if is_host and match_node != null:
+		match_node.net_client_radio(multiplayer.get_remote_sender_id(), cmd, look_at)
+
+
+@rpc("any_peer", "reliable")
 func c_buy(item: String) -> void:
 	if is_host and match_node != null:
 		match_node.net_client_buy(multiplayer.get_remote_sender_id(), item)

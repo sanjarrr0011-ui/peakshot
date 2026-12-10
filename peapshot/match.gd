@@ -104,6 +104,10 @@ var _killcam_t := 0.0
 var _killcam: Actor
 var _report := {}                  # client: last damage report from the host
 var _callout_cd := {}              # Bot -> seconds before it talks again
+var _orders := {}                  # Bot -> {kind, pos, until, by}: radio commands from players
+var _knife_round := false          # Bomb mode opens with a knives-only round; winners pick a side
+var _side_pick_t := 0.0
+var _side_pick_attack := true
 var _callout_global := 0.0
 var _spotted: Dictionary = {}      # enemy Actor -> seconds left on the radar
 var _streak := 0
@@ -129,6 +133,9 @@ var _route_progress := {}   # Bot -> index of its next lane waypoint (Bomb mode)
 var _round_t := 0.0         # seconds since the round went live
 var _execute := false       # attackers stacked up and now go onto the site together
 var _hot_site := ""         # site where defenders saw / heard attackers ("" = none)
+var _fake_site := ""        # this round the attackers fake this site first, then hit the other
+var _real_site := ""
+var _site_memory := {}      # team -> {"A": losses, "B": losses}: bots avoid sites they lose on
 var _hot_t := 0.0
 var _buy_t := 0.0           # seconds of buy time left (Bomb mode)
 var _loss_streak := [0, 0]  # consecutive round losses per team (loss bonus)
@@ -468,6 +475,8 @@ func _start_match(map_name: String) -> void:
 	_player_attacking = true
 	_reset_econ = true
 	_loss_streak = [0, 0]
+	_knife_round = Meta.mode == "Bomb"
+	_side_pick_t = 0.0
 
 	Actor.Fx.splat_texture()  # build the blood texture now, not on the first hit
 	current_map = MapData.get_map(map_name)
@@ -535,6 +544,9 @@ func _start_match(map_name: String) -> void:
 
 	if net.is_host:
 		_host_add_humans()
+	_assign_roles()
+	Bot.danger = {}
+	_site_memory = {0: {"A": 0.0, "B": 0.0}, 1: {"A": 0.0, "B": 0.0}}
 	for a: Actor in actors:
 		a.died.connect(_on_actor_died.bind(a))
 		a.damaged.connect(_on_actor_damaged.bind(a))
@@ -640,6 +652,7 @@ func _begin_round() -> void:
 	_round_kills = 0
 	_dmg_round.clear()
 	_round_k.clear()
+	_orders.clear()
 	_killcam_t = 0.0
 	hud.show_scoreboard(false)
 	hud.set_hp(player.hp, Actor.MAX_HP)
@@ -649,12 +662,26 @@ func _begin_round() -> void:
 	hud.set_progress("", -1.0)
 	hud.set_objective("")
 	_stop_spectating()
-	if mode == "Bomb":
+	if mode == "Bomb" and _knife_round:
+		# Knife round: knives only, no bomb, no buying.
+		for act: Actor in actors:
+			act.apply_loadout({"weapons": [], "nades": [0, 0, 0], "money": act.money, "armor": 0, "helmet": false})
+		if net.is_host:
+			for h: RemoteActor in humans:
+				net.event("loadout", {"lo": h.loadout_dict(), "w": Actor.W_KNIFE}, 0, h.peer_id)
+		_bomb_state = "none"
+		_bomb_carrier = null
+		_clock = 60.0
+		if _bomb_node != null:
+			_bomb_node.visible = false
+	elif mode == "Bomb":
 		_setup_bomb_round()
 		for bb: Bot in bots:
 			bb.auto_buy()
-	_buy_t = BUY_FREEZE + BUY_TIME
+	_buy_t = 0.0 if _knife_round else BUY_FREEZE + BUY_TIME
 	hud.show_buy_menu(false)
+	if _knife_round:
+		hud.announce("KNIFE ROUND  ·  winners pick a side", Color(1.0, 0.8, 0.4))
 	_update_score_hud()
 	_timer = BUY_FREEZE if mode == "Bomb" else COUNTDOWN_TIME
 	state = State.COUNTDOWN
@@ -701,6 +728,15 @@ func _process(delta: float) -> void:
 		State.ROUND_OVER:
 			if mode == "Bomb" and _bomb_state == "planted":
 				_tick_bomb_visuals(delta)
+			if _side_pick_t > 0.0:
+				_side_pick_t -= delta
+				if Input.is_physical_key_pressed(KEY_1):
+					_side_pick_attack = true
+				elif Input.is_physical_key_pressed(KEY_2):
+					_side_pick_attack = false
+				hud.set_objective("YOU PICK THE SIDE:   [1] ATTACK%s      [2] DEFEND%s" % [" ◀" if _side_pick_attack else "", "" if _side_pick_attack else " ◀"])
+				# Team 0 attacks if the winning team (ours) chose attack.
+				_player_attacking = _side_pick_attack if player.team == 0 else not _side_pick_attack
 			_timer -= delta
 			if _timer <= 0.0:
 				if _match_done or _match_finished():
@@ -768,7 +804,9 @@ func _update_score_hud() -> void:
 		"Bomb":
 			hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
 			var side := "ATTACK" if _player_attacking else "DEFEND"
-			if _bomb_state == "planted":
+			if _knife_round:
+				hud.set_sub_text("KNIFE ROUND   ·   %s" % _fmt_time(_clock))
+			elif _bomb_state == "planted":
 				hud.set_sub_text("%s   ·   BOMB PLANTED ON %s   ·   %s" % [side, _bomb_site, _fmt_time(_bomb_timer)], RED)
 			else:
 				hud.set_sub_text("%s   ·   ROUND %d   ·   %s" % [side, _round_num + 1, _fmt_time(_clock)])
@@ -920,6 +958,8 @@ func _on_actor_died(who: Actor) -> void:
 			var per: Dictionary = _dmg_round[att]
 			if per.has(who) and int(per[who][0]) >= 40:
 				_stat(att)["assists"] += 1
+	if who is Bot and killer != null and killer != who and killer.team != who.team:
+		Bot.remember_danger(who.team, killer.global_position)
 	if who is Bot and not (who is RemoteActor) and killer != null and killer != who:
 		_callout(who, "I'm down! %s%s" % [killer.weapon_name(), _zone_suffix(killer.global_position)], true)
 	if who == player and killer != null and killer != who:
@@ -980,6 +1020,7 @@ func _on_actor_died(who: Actor) -> void:
 
 func _tick_tdm(delta: float) -> void:
 	_clock -= delta
+	_apply_orders()
 	for a: Actor in _respawn.keys().duplicate():
 		var t: float = float(_respawn[a]) - delta
 		if a is RemoteActor and (a as RemoteActor).net_disconnected:
@@ -1147,7 +1188,17 @@ func _setup_bomb_round() -> void:
 	_defuser = null
 	_clock = BOMB_ROUND_TIME
 	_bomb_timer = BOMB_TIMER
-	_attack_site = "A" if randf() < 0.5 else "B"
+	# Bots remember where their attacks failed and lean toward the other site.
+	var memo: Dictionary = _site_memory.get(_attack_team(), {"A": 0.0, "B": 0.0})
+	var wa := 1.0 / (1.0 + float(memo["A"]))
+	var wb := 1.0 / (1.0 + float(memo["B"]))
+	_attack_site = "A" if randf() * (wa + wb) < wa else "B"
+	# Sometimes: fake the other site first (noise + utility), then rotate and hit this one.
+	_fake_site = ""
+	_real_site = _attack_site
+	if randf() < 0.3:
+		_fake_site = "B" if _attack_site == "A" else "A"
+		_attack_site = _fake_site
 	_route_progress.clear()
 	_round_t = 0.0
 	_execute = false
@@ -1190,6 +1241,12 @@ func _drop_bomb(pos: Vector3) -> void:
 
 
 func _tick_bomb(delta: float) -> void:
+	if _knife_round:
+		_clock -= delta
+		if _clock <= 0.0:
+			var w := 0 if _alive(0) > _alive(1) else (1 if _alive(1) > _alive(0) else randi() % 2)
+			_round_end(w, "TIME RAN OUT")
+		return
 	_round_t += delta
 	_hot_t = maxf(_hot_t - delta, 0.0)
 	if _hot_t <= 0.0:
@@ -1198,6 +1255,7 @@ func _tick_bomb(delta: float) -> void:
 	if _assign_t <= 0.0:
 		_assign_t = 0.4
 		_assign_bomb_goals()
+		_apply_orders()
 
 	var hint := ""
 	match _bomb_state:
@@ -1363,6 +1421,9 @@ func _check_elimination() -> void:
 func _round_end(winner: int, reason: String) -> void:
 	if state != State.PLAYING:
 		return
+	if _knife_round:
+		_end_knife_round(winner)
+		return
 	state = State.ROUND_OVER
 	_timer = BOMB_ROUND_OVER_TIME
 	if winner == 0:
@@ -1379,6 +1440,14 @@ func _round_end(winner: int, reason: String) -> void:
 		act.busy = false
 		act.set_frozen(true)
 	_round_mvp(winner)
+	if mode == "Bomb" and not _site_memory.is_empty():
+		var atk_t := _attack_team()
+		var memo: Dictionary = _site_memory[atk_t]
+		var tried := _real_site if _real_site != "" else _attack_site
+		if winner != atk_t:
+			memo[tried] = float(memo[tried]) + 1.0
+		else:
+			memo[tried] = maxf(float(memo[tried]) - 0.5, 0.0)
 	# Economy: winners get the win reward, losers a loss bonus that grows with
 	# consecutive losses; attackers who planted get a bit extra even if they lost.
 	var loser := 1 - winner
@@ -1434,7 +1503,7 @@ func _assign_bomb_goals() -> void:
 		var b := attackers[i]
 		if b._target_vis:
 			fighting = true
-		if not routes.is_empty() and _bomb_state != "planted" and b != fetcher:
+		if not routes.is_empty() and _bomb_state != "planted" and b != fetcher and b.role != "lurker":
 			laning += 1
 			var route: Array = routes[i % routes.size()]
 			if int(_route_progress.get(b, 0)) >= route.size():
@@ -1444,6 +1513,16 @@ func _assign_bomb_goals() -> void:
 			or (laning > 0 and waiting >= maxi(1, int(ceil(float(laning) * 0.75)))) or human_attacker and _round_t > 18.0):
 		_execute = true
 		_execute_utility(attackers, site_c)
+		if _fake_site != "":
+			# That was the fake: everyone rotates to the real site, straight there.
+			_attack_site = _real_site
+			_fake_site = ""
+			site_c = _site_pos(_attack_site)
+			routes = []
+			for b: Bot in attackers:
+				_route_progress[b] = 999
+			if not attackers.is_empty():
+				_callout(attackers[0], "That was the fake! Rotate to %s!" % _attack_site, true)
 		if not attackers.is_empty():
 			_callout(attackers[0], "Go go go! Hitting %s" % _attack_site, true)
 	for i in attackers.size():
@@ -1451,7 +1530,12 @@ func _assign_bomb_goals() -> void:
 		var off := Vector3(cos(float(i) * 2.1), 0.0, sin(float(i) * 2.1)) * 2.2
 		b.goal_look = mid + Vector3.UP * 1.5
 		# Walk the attacker's lane first (long / short / tunnels), then go to the site.
-		var wp := _next_waypoint(b, i, routes)
+		# The lurker walks the OTHER site's lane alone: pressure and flanks.
+		var lane_routes := routes
+		if b.role == "lurker" and _bomb_state != "planted" and not _execute:
+			var other := "B" if _attack_site == "A" else "A"
+			lane_routes = (current_map.get("routes", {}) as Dictionary).get(other, routes)
+		var wp := _next_waypoint(b, i, lane_routes)
 		b.on_route = _bomb_state != "planted" and b != fetcher and wp != Vector3.INF
 		if b.on_route:
 			b.goal = wp
@@ -1459,7 +1543,7 @@ func _assign_bomb_goals() -> void:
 			continue
 		if not _execute and _bomb_state != "planted" and b != fetcher and not routes.is_empty():
 			# Lane walked: hold the stack point, watching the site, until the team is ready.
-			var route2: Array = routes[i % routes.size()]
+			var route2: Array = lane_routes[i % lane_routes.size()]
 			b.goal = route2[route2.size() - 1]
 			b.goal_action = "hold"
 			b.goal_look = site_c + Vector3.UP * 1.5
@@ -1578,7 +1662,7 @@ func _host_add_humans() -> void:
 		var r := BotScene.instantiate()
 		r.set_script(RemoteScript)
 		var ra := r as RemoteActor
-		ra.role = "proxy"
+		ra.net_role = "proxy"
 		ra.peer_id = peer
 		ra.team = t
 		ra.team_colors = true
@@ -1741,7 +1825,7 @@ func net_client_start(map_name: String, mode_name: String, roster: Array, my_pee
 			var b := BotScene.instantiate()
 			b.set_script(RemoteScript)
 			var ra := b as RemoteActor
-			ra.role = "puppet"
+			ra.net_role = "puppet"
 			ra.cosmetic = true
 			ra.team = int(r["team"])
 			ra.team_colors = true
@@ -2027,6 +2111,136 @@ func _dm_score_text() -> String:
 	if leader == null or leader == player:
 		return "YOU LEAD   ·   %d KILLS" % mine
 	return "YOU %d   ·   LEADER %s %d" % [mine, _actor_name(leader).to_upper(), int(_stat(leader)["kills"])]
+
+
+## Knife round over: no score, no money; the winners choose attack or defence.
+func _end_knife_round(winner: int) -> void:
+	state = State.ROUND_OVER
+	_knife_round = false
+	_reset_econ = true
+	for act: Actor in actors:
+		act.busy = false
+		act.set_frozen(true)
+	var we_won := player != null and winner == player.team
+	_center("KNIFE ROUND WON" if we_won else "KNIFE ROUND LOST")
+	if we_won:
+		# 5 seconds to choose: 1 = attack, 2 = defend (attack if you do not choose).
+		_side_pick_t = 5.0
+		_side_pick_attack = true
+		_timer = 5.5
+		hud.set_objective("YOU PICK THE SIDE:   [1] ATTACK      [2] DEFEND")
+	else:
+		# The bots take defence (the stronger side on these maps): you attack first.
+		_player_attacking = winner != 0
+		_timer = BOMB_ROUND_OVER_TIME
+		hud.set_objective("THE ENEMY CHOSE TO DEFEND" if winner != 0 else "")
+	_update_score_hud()
+
+
+## Every team gets an entry fragger, an AWPer, a support player and a lurker.
+func _assign_roles() -> void:
+	if mode == "Deathmatch" or mode == "Duel":
+		return
+	for t in 2:
+		var roles := ["entry", "awper", "support", "lurker", "rifler"]
+		var k := 0
+		for b: Bot in bots:
+			if b.team == t and not (b is RemoteActor):
+				b.set_role(roles[k % roles.size()])
+				k += 1
+
+
+## Radio command from a player (0 go, 1 backup, 2 enemy spotted, 3 fall back, 4 hold).
+func radio(cmd: int, sender: Actor, look_point: Vector3 = Vector3.INF) -> void:
+	if sender == null or state == State.MENU:
+		return
+	if _net_client:
+		var lp := Vector3.INF
+		if sender.camera != null:
+			lp = _look_point(sender)
+		net.c_radio.rpc_id(1, cmd, lp)
+		return
+	if look_point == Vector3.INF:
+		look_point = _look_point(sender)
+	var line := "%s (radio): %s" % [sender.display_name if sender != player else "You", HudScript.RADIO[cmd]]
+	if player != null and sender.team == player.team:
+		hud.chat(line, Color(0.7, 1.0, 0.75))
+	if net.is_host:
+		net.event("chat", {"text": line, "team": sender.team})
+	var now := Time.get_ticks_msec() / 1000.0
+	var mates: Array[Bot] = []
+	for b: Bot in bots:
+		if b.alive and b.team == sender.team and not (b is RemoteActor):
+			mates.append(b)
+	mates.sort_custom(func(x: Bot, y: Bot) -> bool:
+		return x.global_position.distance_to(sender.global_position) < y.global_position.distance_to(sender.global_position))
+	match cmd:
+		0:
+			if mode == "Bomb" and sender.team == _attack_team():
+				_execute = true
+				_round_t = maxf(_round_t, 31.0)
+			for b: Bot in mates:
+				_orders.erase(b)
+			if not mates.is_empty():
+				_callout(mates[0], "Roger, going in!", true)
+		1:
+			for k in mini(2, mates.size()):
+				_orders[mates[k]] = {"kind": "follow", "by": sender, "until": now + 15.0}
+			if not mates.is_empty():
+				_callout(mates[0], "On my way!", true)
+		2:
+			for b: Bot in mates:
+				if look_point != Vector3.INF and b.global_position.distance_to(look_point) < 45.0:
+					b._last_known = look_point
+					b._last_known_t = 0.0
+			if not mates.is_empty():
+				_callout(mates[0], "Checking it!", true)
+		3:
+			for b: Bot in mates:
+				_orders[b] = {"kind": "follow", "by": sender, "until": now + 12.0}
+			if not mates.is_empty():
+				_callout(mates[0], "Falling back!", true)
+		4:
+			for b: Bot in mates:
+				_orders[b] = {"kind": "hold", "pos": b.global_position, "until": now + 15.0}
+			if not mates.is_empty():
+				_callout(mates[0], "Holding!", true)
+
+
+func _look_point(a: Actor) -> Vector3:
+	var from := a.get_aim_origin()
+	var q := PhysicsRayQueryParameters3D.create(from, from + a.get_aim_direction() * 80.0)
+	q.collision_mask = 1
+	var hit := world.get_world_3d().direct_space_state.intersect_ray(q)
+	return hit["position"] if not hit.is_empty() else from + a.get_aim_direction() * 30.0
+
+
+func net_client_radio(peer: int, cmd: int, look_point: Vector3) -> void:
+	var p := _proxy_for(peer)
+	if p != null:
+		radio(cmd, p, look_point)
+
+
+## Active radio orders override the bots' own plans.
+func _apply_orders() -> void:
+	var now := Time.get_ticks_msec() / 1000.0
+	for b: Bot in _orders.keys():
+		var o: Dictionary = _orders[b]
+		if not is_instance_valid(b) or not b.alive or now > float(o["until"]):
+			_orders.erase(b)
+			continue
+		if o["kind"] == "follow":
+			var by: Actor = o["by"]
+			if by == null or not is_instance_valid(by) or not by.alive:
+				_orders.erase(b)
+				continue
+			b.goal = by.global_position + (b.global_position - by.global_position).normalized() * 2.0
+			b.goal_action = "hold"
+			b.on_route = false
+		else:
+			b.goal = o["pos"]
+			b.goal_action = "hold"
+			b.on_route = false
 
 
 ## Where on the map a position is, for callouts ("" if nowhere special).

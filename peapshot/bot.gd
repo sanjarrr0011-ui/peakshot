@@ -36,6 +36,47 @@ var goal_action := ""           # "", "plant", "defuse", "hold"
 var goal_look := Vector3.INF    # where to watch while holding
 var on_route := false           # walking an attack lane: only fight what is close
 signal spotted(enemy: Actor)    # first sight of an enemy after a while (team callouts)
+## Team role, like in a real CS team:
+##   entry   - goes in first, aggressive, quick to shoot, likes to jump
+##   awper   - AWM, holds long angles from range
+##   support - buys and throws the utility before the others
+##   lurker  - attacks alone from the other side of the map (flanks, makes noise)
+##   rifler  - the solid all-rounder
+var role := "rifler"
+## Places where team-mates were killed from: pre-aimed when walking near them.
+## Shared per team: team id -> Array[Vector3]. Learned during the match.
+static var danger: Dictionary = {}
+
+
+func set_role(r: String) -> void:
+	role = r
+	match r:
+		"entry":
+			_favorite = W_RIFLE if randf() < 0.6 else W_SMG
+			reaction_time *= 0.85
+			hop_chance = minf(hop_chance * 2.5, 0.35)
+			preferred_range = 9.0
+		"awper":
+			_favorite = W_AWM
+			preferred_range = 26.0
+		"support":
+			_favorite = W_CARBINE if randf() < 0.5 else W_RIFLE
+		"lurker":
+			_favorite = W_RIFLE if randf() < 0.5 else W_SCOUT
+			hop_chance = 0.0   # lurkers move quietly
+		_:
+			_favorite = W_RIFLE if randf() < 0.55 else W_CARBINE
+
+
+static func remember_danger(team_id: int, pos: Vector3) -> void:
+	var list: Array = danger.get(team_id, [])
+	for p: Vector3 in list:
+		if p.distance_to(pos) < 4.0:
+			return
+	list.append(pos)
+	while list.size() > 10:
+		list.pop_front()
+	danger[team_id] = list
 
 ## Current target (the closest visible enemy, or the duel opponent).
 var target: Actor
@@ -316,6 +357,11 @@ func auto_buy() -> void:
 		buy(str(W_DEAGLE))
 	elif primary() < 0 and money >= 700 and randf() < 0.5:
 		buy(str(W_DEAGLE))
+	# Support players buy the full set of grenades before anything else extra.
+	if role == "support" and primary() >= 0:
+		for item: String in ["smoke", "flash", "flash", "he"]:
+			if money >= 300:
+				buy(item)
 	# Armour before grenades: kevlar keeps you alive, utility is a bonus.
 	if primary() >= 0 and (armor < 100 or not helmet) and money >= 1000:
 		buy("helmet")
@@ -805,9 +851,10 @@ func _roam(delta: float) -> Vector3:
 	# Where to face: remembered danger, else the way we walk, pre-aimed at head height.
 	if look == Vector3.INF:
 		if wish.length_squared() > 0.01:
-			# Pre-aim: look a few metres further along the path, so corners are
-			# cleared with the crosshair already at head height.
-			look = _path_ahead(7.0) + Vector3.UP * 1.5
+			# Pre-aim: a remembered danger spot in view (where team-mates died from),
+			# else a few metres further along the path, at head height.
+			var spot := _danger_in_view()
+			look = spot if spot != Vector3.INF else _path_ahead(7.0) + Vector3.UP * 1.5
 		elif goal_look != Vector3.INF:
 			look = goal_look
 	if look != Vector3.INF:
@@ -824,6 +871,17 @@ func _roam(delta: float) -> Vector3:
 	else:
 		_jump = _bhop_held
 	return wish
+
+
+func _danger_in_view() -> Vector3:
+	var fwd := -global_transform.basis.z
+	for p: Vector3 in danger.get(team, []):
+		var to := p - global_position
+		var d := Vector2(to.x, to.z).length()
+		if d > 6.0 and d < 32.0 and Vector2(fwd.x, fwd.z).dot(Vector2(to.x, to.z).normalized()) > 0.3 \
+				and _clear_line(get_aim_origin(), p + Vector3.UP * 1.5):
+			return p + Vector3.UP * 1.5
+	return Vector3.INF
 
 
 ## Nearest gun on the floor within 25 m (only wanted when we have no primary).
