@@ -17,6 +17,8 @@ static func get_map(map_name: String) -> Dictionary:
 			return _harbor()
 		"Outpost":
 			return _outpost()
+		"Range":
+			return _range()
 		_:
 			return _bazaar()
 
@@ -401,4 +403,31 @@ static func _outpost() -> Dictionary:
 		"A": [[Vector3(-46.0, 0.0, 46.0), Vector3(2.0, 0.0, 46.0)], [Vector3(-46.0, 0.0, 46.0), Vector3(2.0, 0.0, 46.0)], [Vector3(-22.0, 0.0, 6.0), Vector3(-2.0, 2.2, 6.0), Vector3(10.0, 2.2, 18.0)]],
 		"B": [[Vector3(-46.0, 0.0, -46.0), Vector3(-2.0, 0.0, -46.0)], [Vector3(-46.0, 0.0, -46.0), Vector3(-2.0, 0.0, -46.0)], [Vector3(-26.0, 0.0, 10.0), Vector3(2.0, 0.0, -2.0), Vector3(2.0, 0.0, -22.0)]],
 	}
+	return m
+
+
+## Aim training range: one big open yard, a few crates, the player on the west side.
+static func _range() -> Dictionary:
+	var rows: Array[String] = []
+	for r in 30:
+		if r == 0 or r == 29:
+			rows.append("#".repeat(30))
+		else:
+			var line := "#" + ".".repeat(28) + "#"
+			if r in [8, 21]:
+				line = line.substr(0, 14) + "x" + line.substr(15)
+			if r in [12, 17]:
+				line = line.substr(0, 20) + "X" + line.substr(21)
+			rows.append(line)
+	var m := _grid_map(rows, {
+		"walls": [Color(0.40, 0.44, 0.50)], "trim": Color(0.8, 0.8, 0.8), "tile": Color(0.95, 0.85, 0.2),
+		"wood": Color(0.42, 0.30, 0.18), "floor": Color(0.45, 0.47, 0.5), "accent": Color(1.0, 0.9, 0.4),
+		"site_a": Color(0.5, 0.5, 0.5), "site_b": Color(0.5, 0.5, 0.5),
+		"textures": {"wall": "Concrete034", "floor": "Concrete034", "wood": "Wood099", "metal": "CorrugatedSteel005"},
+	})
+	m["name"] = "Range"
+	m["description"] = "Aim training"
+	m["spawn_a"] = Vector3(-46.0, 0.1, 0.0)
+	m["spawn_b"] = Vector3(46.0, 0.1, 0.0)
+	m["mid"] = Vector3(0.0, 0.0, 0.0)
 	return m

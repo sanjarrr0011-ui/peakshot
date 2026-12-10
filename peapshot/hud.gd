@@ -463,9 +463,9 @@ func show_scoreboard(on: bool, title: String = "", rows: Array = []) -> void:
 		var col := Color(0.45, 0.8, 1.0) if last_team == 0 else Color(1.0, 0.45, 0.42)
 		if not bool(r["alive"]):
 			col = col.darkened(0.45)
-		var nm := str(r["name"]) + ("   ☠" if not bool(r["alive"]) else "") + str(r.get("extra", ""))
+		var nm := str(r["name"]) + ("   (dead)" if not bool(r["alive"]) else "") + str(r.get("extra", ""))
 		var cells := [str(r["kills"]), str(r.get("assists", 0)), str(r["deaths"]), str(r.get("dmg", 0)),
-			str(r.get("hs", 0)), "★".repeat(mini(int(r.get("mvp", 0)), 5)) if int(r.get("mvp", 0)) > 0 else ""]
+			str(r.get("hs", 0)), "*".repeat(mini(int(r.get("mvp", 0)), 5)) if int(r.get("mvp", 0)) > 0 else ""]
 		_board_rows.add_child(_board_line(nm, cells, col, bool(r["me"])))
 
 
@@ -834,7 +834,7 @@ func set_mode(mode_name: String) -> void:
 		c.queue_free()
 	if _team_mode:
 		_enemy_label.remove_theme_color_override("font_color")
-	var extra := "  •  E plant/defuse" if mode_name == "Bomb" else ""
+	var extra := "  •  E plant/defuse" if mode_name == "Bomb" else ("  •  E carry hostage" if mode_name == "Hostage" else "")
 	_hint.text = "WASD move  •  SHIFT walk  •  CTRL crouch  •  LMB shoot  •  RMB scope  •  1-4 slots  •  B buy  •  R reload" + extra
 	_hint.visible = touch == null
 

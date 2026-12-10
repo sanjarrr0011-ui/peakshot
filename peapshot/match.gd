@@ -106,6 +106,17 @@ var _report := {}                  # client: last damage report from the host
 var _callout_cd := {}              # Bot -> seconds before it talks again
 var _orders := {}                  # Bot -> {kind, pos, until, by}: radio commands from players
 var _knife_round := false          # Bomb mode opens with a knives-only round; winners pick a side
+# --- Training ---
+var _train_kills := 0
+var _train_react_sum := 0.0
+var _train_start := 0.0
+var _train_spawn_t := {}           # dummy -> time it appeared (reaction time)
+var _train_clock := 0.0            # game time on the range (independent of frame rate)
+# --- Hostage mode ---
+const RESCUE_RADIUS := 8.0
+const PICKUP_TIME := 1.0
+var _hostages: Array = []          # [{node, pos, carrier, rescued}]
+var _pick_t := {}                  # Actor -> seconds holding E on a hostage
 var _side_pick_t := 0.0
 var _side_pick_attack := true
 var _callout_global := 0.0
@@ -427,6 +438,7 @@ func _return_to_menu() -> void:
 
 func _clear_match() -> void:
 	Actor.Fx.clear()
+	_clear_hostages()
 	_clear_drops()
 	humans.clear()
 	_by_id.clear()
@@ -475,10 +487,12 @@ func _start_match(map_name: String) -> void:
 	_player_attacking = true
 	_reset_econ = true
 	_loss_streak = [0, 0]
-	_knife_round = Meta.mode == "Bomb"
+	_knife_round = Meta.mode == "Bomb" or Meta.mode == "Hostage"
 	_side_pick_t = 0.0
 
 	Actor.Fx.splat_texture()  # build the blood texture now, not on the first hit
+	if mode == "Training":
+		map_name = "Range"
 	current_map = MapData.get_map(map_name)
 	arena = Arena.new()
 	world.add_child(arena)
@@ -510,6 +524,14 @@ func _start_match(map_name: String) -> void:
 		bot.setup(player)
 		hud.set_enemy_info(opponent)
 		bot.health_changed.connect(hud.set_enemy_hp)
+	elif mode == "Training":
+		# Aim range: six targets that never shoot back; half of them strafe.
+		for i in 6:
+			var tgt := Meta.make_opponent(Meta.difficulty)
+			tgt["name"] = "Target %d" % (i + 1)
+			var d := _spawn_bot(1, tgt, true)
+			d.dummy = true
+		opponent = {"name": "Targets", "rating": 0, "rank_index": 0, "rank": "TRAINING", "color": Color(1, 0.9, 0.4), "level": 1}
 	elif mode == "Deathmatch":
 		# Everyone for themselves: every bot is its own team.
 		for i in TEAM_SIZE * 2 - 1:
@@ -589,7 +611,7 @@ func _spawn_bot(team_id: int, profile: Dictionary, team_colors: bool) -> Bot:
 
 ## Team 0 starts at spawn_a unless it is defending in Bomb mode.
 func _team_on_side_a(team_id: int) -> bool:
-	var player_side_a := _player_attacking if mode == "Bomb" else true
+	var player_side_a := _player_attacking if _rounds() else true
 	return player_side_a if team_id == 0 else not player_side_a
 
 
@@ -613,14 +635,14 @@ func _yaw_towards(from: Vector3, to: Vector3) -> float:
 
 func _begin_round() -> void:
 	Actor.Nade.clear_all()
-	if mode == "Bomb":
+	if _rounds():
 		_clear_drops()
 		if net.is_host:
 			net.event("undrop_all", {})
 	var counts := [0, 0]
 	var a: Vector3 = current_map.get("spawn_a", Vector3(-25.0, 0.1, 0.0))
 	var b: Vector3 = current_map.get("spawn_b", Vector3(25.0, 0.1, 0.0))
-	var eco := mode == "Bomb"
+	var eco := _rounds()
 	for act: Actor in actors:
 		act.eco_mode = eco
 		if eco:
@@ -662,7 +684,7 @@ func _begin_round() -> void:
 	hud.set_progress("", -1.0)
 	hud.set_objective("")
 	_stop_spectating()
-	if mode == "Bomb" and _knife_round:
+	if _rounds() and _knife_round:
 		# Knife round: knives only, no bomb, no buying.
 		for act: Actor in actors:
 			act.apply_loadout({"weapons": [], "nades": [0, 0, 0], "money": act.money, "armor": 0, "helmet": false})
@@ -678,12 +700,18 @@ func _begin_round() -> void:
 		_setup_bomb_round()
 		for bb: Bot in bots:
 			bb.auto_buy()
+	elif mode == "Hostage":
+		_setup_hostage_round()
+		for bb: Bot in bots:
+			bb.auto_buy()
+	elif mode == "Training":
+		_setup_training()
 	_buy_t = 0.0 if _knife_round else BUY_FREEZE + BUY_TIME
 	hud.show_buy_menu(false)
 	if _knife_round:
 		hud.announce("KNIFE ROUND  ·  winners pick a side", Color(1.0, 0.8, 0.4))
 	_update_score_hud()
-	_timer = BUY_FREEZE if mode == "Bomb" else COUNTDOWN_TIME
+	_timer = BUY_FREEZE if _rounds() else COUNTDOWN_TIME
 	state = State.COUNTDOWN
 	_center(str(ceili(_timer)))
 
@@ -725,8 +753,12 @@ func _process(delta: float) -> void:
 				_tick_tdm(delta)
 			elif mode == "Bomb":
 				_tick_bomb(delta)
+			elif mode == "Hostage":
+				_tick_hostage(delta)
+			elif mode == "Training":
+				_tick_training(delta)
 		State.ROUND_OVER:
-			if mode == "Bomb" and _bomb_state == "planted":
+			if _rounds() and _bomb_state == "planted":
 				_tick_bomb_visuals(delta)
 			if _side_pick_t > 0.0:
 				_side_pick_t -= delta
@@ -734,7 +766,7 @@ func _process(delta: float) -> void:
 					_side_pick_attack = true
 				elif Input.is_physical_key_pressed(KEY_2):
 					_side_pick_attack = false
-				hud.set_objective("YOU PICK THE SIDE:   [1] ATTACK%s      [2] DEFEND%s" % [" ◀" if _side_pick_attack else "", "" if _side_pick_attack else " ◀"])
+				hud.set_objective("YOU PICK THE SIDE:   [1] ATTACK%s      [2] DEFEND%s" % [" <" if _side_pick_attack else "", "" if _side_pick_attack else " <"])
 				# Team 0 attacks if the winning team (ours) chose attack.
 				_player_attacking = _side_pick_attack if player.team == 0 else not _side_pick_attack
 			_timer -= delta
@@ -756,12 +788,18 @@ func _process(delta: float) -> void:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
 
+func _rounds() -> bool:
+	return mode == "Bomb" or mode == "Hostage"
+
+
 func _match_finished() -> bool:
 	match mode:
-		"Bomb":
+		"Bomb", "Hostage":
 			return score_player >= BOMB_WINS or score_bot >= BOMB_WINS
 		"Team DM", "Deathmatch":
 			return _match_done
+		"Training":
+			return false
 		_:
 			return score_player >= WINS_NEEDED or score_bot >= WINS_NEEDED
 
@@ -798,12 +836,20 @@ func _update_score_hud() -> void:
 			hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
 			hud.set_sub_text("FIRST TO %d   ·   %s" % [TDM_KILLS, _fmt_time(_clock)])
 			hud.set_alive(_alive(0), _team_count(0), _alive(1), _team_count(1))
+		"Training":
+			var mins := maxf(_train_clock / 60.0, 0.05)
+			var react := _train_react_sum / float(maxi(_train_kills, 1))
+			var acc := 0.0 if _fired == 0 else float(_hit) / float(_fired) * 100.0
+			hud.set_score_text("KILLS %d   ·   %.0f / MIN" % [_train_kills, float(_train_kills) / mins])
+			hud.set_sub_text("AIM TRAINING   ·   AVG REACTION %.2f s   ·   ACCURACY %.0f%%   ·   ESC to quit" % [react if _train_kills > 0 else 0.0, acc])
 		"Deathmatch":
 			hud.set_score_text(_dm_score_text())
 			hud.set_sub_text("WARMUP DEATHMATCH   ·   FIRST TO %d   ·   %s" % [DM_KILLS, _fmt_time(_clock)])
-		"Bomb":
+		"Bomb", "Hostage":
 			hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
 			var side := "ATTACK" if _player_attacking else "DEFEND"
+			if mode == "Hostage":
+				side = "RESCUE" if _player_attacking else "GUARD"
 			if _knife_round:
 				hud.set_sub_text("KNIFE ROUND   ·   %s" % _fmt_time(_clock))
 			elif _bomb_state == "planted":
@@ -835,7 +881,7 @@ func _on_player_kill(victim: Actor) -> void:
 	_streak = _streak + 1 if now - _streak_t < 4.0 else 1
 	_streak_t = now
 	_round_kills += 1
-	if mode == "Bomb" and _round_kills >= _team_count(1):
+	if _rounds() and _round_kills >= _team_count(1):
 		hud.announce("ACE!", Color(1.0, 0.35, 0.9))
 		Sounds.play("win")
 		return
@@ -863,10 +909,10 @@ func _update_scoreboard() -> void:
 	for a: Actor in actors:
 		var s := _stat(a)
 		var extra := ""
-		if mode == "Bomb" and a == _bomb_carrier:
+		if _rounds() and a == _bomb_carrier:
 			extra = "   [BOMB]"
 		var shots_k := maxi(int(s["kills"]), 1)
-		var adr := float(s["dmg"]) / float(maxi(int(s["rounds"]), 1)) if mode == "Bomb" else float(s["dmg"])
+		var adr := float(s["dmg"]) / float(maxi(int(s["rounds"]), 1)) if _rounds() else float(s["dmg"])
 		rows.append({"name": _actor_name(a), "kills": s["kills"], "deaths": s["deaths"], "assists": s["assists"],
 			"dmg": int(round(adr)), "hs": int(round(100.0 * float(s["hs"]) / float(shots_k))), "mvp": s["mvp"],
 			"team": 0 if mode == "Deathmatch" else (0 if a.team == player.team else 1),
@@ -897,11 +943,15 @@ func _update_radar(delta: float) -> void:
 		if a.team != player.team and a.alive and (a.is_loud() or _player_sees(a)):
 			_spotted[a] = 1.5
 	var pts: Array = []
-	if mode == "Bomb":
+	if _rounds():
 		pts.append([_site_pos("A"), Color(1.0, 0.65, 0.25), "site_A"])
 		pts.append([_site_pos("B"), Color(1.0, 0.65, 0.25), "site_B"])
 		if _bomb_state == "dropped" or _bomb_state == "planted":
 			pts.append([_bomb_pos, Color(1.0, 0.25, 0.15), "bomb"])
+	if mode == "Hostage":
+		for h: Dictionary in _hostages:
+			if not bool(h["rescued"]):
+				pts.append([h["pos"], Color(0.45, 1.0, 0.55), "bomb"])
 	for a: Actor in actors:
 		if a == player:
 			continue
@@ -965,7 +1015,7 @@ func _on_actor_died(who: Actor) -> void:
 	if who == player and killer != null and killer != who:
 		_show_death_report(killer)
 		_killcam = killer
-		_killcam_t = 2.2 if mode != "Bomb" else 3.0
+		_killcam_t = 2.2 if not _rounds() else 3.0
 	elif net.is_host and who is RemoteActor and killer != null and killer != who:
 		net.event("report", {"text": _report_text(who, killer), "k": killer.net_id}, 0, (who as RemoteActor).peer_id)
 
@@ -981,6 +1031,11 @@ func _on_actor_died(who: Actor) -> void:
 				_center("ROUND LOST")
 			for act: Actor in actors:
 				act.set_frozen(true)
+		"Training":
+			if killer == player:
+				_train_kills += 1
+				_train_react_sum += _train_clock - float(_train_spawn_t.get(who, 0.0))
+			_respawn[who] = 0.5
 		"Deathmatch":
 			_respawn[who] = DM_RESPAWN
 			_drop_from(who)
@@ -1003,7 +1058,7 @@ func _on_actor_died(who: Actor) -> void:
 			_drop_from(who)
 			if score_player >= TDM_KILLS or score_bot >= TDM_KILLS:
 				_finish_tdm()
-		"Bomb":
+		"Bomb", "Hostage":
 			_drop_from(who)
 			if killer != null and killer != who and killer.team != who.team:
 				killer.add_money(_kill_reward(who.last_weapon))
@@ -1440,7 +1495,7 @@ func _round_end(winner: int, reason: String) -> void:
 		act.busy = false
 		act.set_frozen(true)
 	_round_mvp(winner)
-	if mode == "Bomb" and not _site_memory.is_empty():
+	if _rounds() and not _site_memory.is_empty():
 		var atk_t := _attack_team()
 		var memo: Dictionary = _site_memory[atk_t]
 		var tried := _real_site if _real_site != "" else _attack_site
@@ -1677,14 +1732,82 @@ func _host_wire_network() -> void:
 		var a: Actor = actors[i]
 		a.net_id = i
 		_by_id[i] = a
-		a.fired.connect(_net_on_fired.bind(a))
-		a.threw.connect(_net_on_threw.bind(a))
-		a.respawned.connect(_net_on_respawned.bind(a))
-		a.died.connect(_net_on_died.bind(a))
-		if a is RemoteActor:
-			var ra := a as RemoteActor
-			ra.health_changed.connect(func(hp: int, _m: int) -> void:
-				net.event("hurt", {"hp": hp, "dir": ra.last_hit_dir, "head": ra.last_hit_head}, 0, ra.peer_id))
+		_wire_actor(a)
+
+
+func _wire_actor(a: Actor) -> void:
+	a.fired.connect(_net_on_fired.bind(a))
+	a.threw.connect(_net_on_threw.bind(a))
+	a.respawned.connect(_net_on_respawned.bind(a))
+	a.died.connect(_net_on_died.bind(a))
+	if a is RemoteActor:
+		var ra := a as RemoteActor
+		ra.health_changed.connect(func(hp: int, _m: int) -> void:
+			net.event("hurt", {"hp": hp, "dir": ra.last_hit_dir, "head": ra.last_hit_head}, 0, ra.peer_id))
+
+
+## Host: somebody joined while a match is running. They take over a bot's slot (same id),
+## sit out the current round in round modes, and get the whole match sent to them.
+func net_join_midgame(peer: int) -> void:
+	if not net.is_host or state == State.MENU or state == State.MATCH_OVER or mode == "Training" or mode == "Duel":
+		return
+	if _proxy_for(peer) != null:
+		return
+	var want_team := 1 if friends_vs_host else 0
+	if humans.size() % 2 == 1:
+		want_team = 1 - want_team
+	var victim: Bot = null
+	for b: Bot in bots:
+		if b is RemoteActor:
+			continue
+		if mode == "Deathmatch" or b.team == want_team:
+			if victim == null or (victim.alive and not b.alive):
+				victim = b
+	if victim == null:
+		for b: Bot in bots:
+			if not (b is RemoteActor):
+				victim = b
+				break
+	if victim == null:
+		return
+	var idx := actors.find(victim)
+	var nid := victim.net_id
+	if victim == _bomb_carrier and _bomb_state == "carried":
+		_drop_bomb(victim.global_position)
+	var r := BotScene.instantiate()
+	r.set_script(RemoteScript)
+	var ra := r as RemoteActor
+	ra.net_role = "proxy"
+	ra.peer_id = peer
+	ra.team = victim.team
+	ra.team_colors = true
+	ra.eco_mode = victim.eco_mode
+	ra.opponent = {"name": str(net.lobby.get(peer, "Player")), "rank": "PLAYER", "level": 1, "rank_index": 0}
+	world.add_child(ra)
+	ra.global_position = victim.global_position
+	ra.net_id = nid
+	actors[idx] = ra
+	_by_id[nid] = ra
+	humans.append(ra)
+	bots.erase(victim)
+	_stats.erase(victim)
+	victim.queue_free()
+	ra.died.connect(_on_actor_died.bind(ra))
+	ra.damaged.connect(_on_actor_damaged.bind(ra))
+	_wire_actor(ra)
+	ra.set_side_model(_team_on_side_a(ra.team))
+	# Round modes: wait for the next round. Respawn modes: in after a second.
+	ra.alive = false
+	ra.hp = 0
+	if _rounds():
+		ra.visible = false
+	else:
+		_respawn[ra] = 1.0
+	net.start_match.rpc_id(peer, current_map.get("name", last_map), mode, _roster())
+	for d: Dictionary in _drops:
+		net.event("drop", {"id": d["id"], "w": d["w"], "pos": (d["node"] as Node3D).global_position}, 0, peer)
+	net.event("replace", {"id": nid, "name": ra.display_name}, peer)
+	hud.chat("%s joined the match" % ra.display_name, Color(0.6, 1.0, 0.7))
 
 
 func _roster() -> Array:
@@ -1706,6 +1829,7 @@ func _net_on_threw(kind: int, origin: Vector3, vel: Vector3, a: Actor) -> void:
 
 
 func _net_on_respawned(a: Actor) -> void:
+	a.visible = true
 	net.event("respawn", {"id": a.net_id, "pos": a.global_position, "yaw": a.rotation.y,
 		"atk": _team_on_side_a(a.team), "lo": a.loadout_dict(), "w": a.weapon})
 
@@ -1741,9 +1865,9 @@ func net_client_throw(peer: int, kind: int, origin: Vector3, vel: Vector3) -> vo
 
 func net_client_buy(peer: int, item: String) -> void:
 	var p := _proxy_for(peer)
-	if p == null or not p.alive or (mode == "Bomb" and _buy_t <= 0.0):
+	if p == null or not p.alive or (_rounds() and _buy_t <= 0.0):
 		return
-	if p.buy(item, mode != "Bomb"):
+	if p.buy(item, not _rounds()):
 		net.event("loadout", {"lo": p.loadout_dict(), "w": p.weapon}, 0, peer)
 
 
@@ -1772,8 +1896,10 @@ func net_snapshot() -> Dictionary:
 		"bs": _bomb_state, "bp": _bomb_pos, "bsite": _bomb_site, "bt": _bomb_timer,
 		"car": _bomb_carrier.net_id if _bomb_carrier != null else -1, "pt": _plant_t,
 		"def": _defuser.net_id if _defuser != null else -1, "dt": _defuse_t,
-		"atk": _attack_team() if mode == "Bomb" else 0, "buy": _buy_t, "mode": mode,
+		"atk": _attack_team() if _rounds() else 0, "buy": _buy_t, "mode": mode,
 		"stats": _stats_for_net(),
+		"hos": _hostages.map(func(h: Dictionary) -> Array:
+			return [h["pos"], (h["carrier"] as Actor).net_id if h["carrier"] != null and is_instance_valid(h["carrier"]) else -1, h["rescued"]]),
 	}
 
 
@@ -1788,8 +1914,12 @@ func _stats_for_net() -> Array:
 # --- Client side ------------------------------------------------------------------------
 
 ## Client: build the same match the host started and wait for its snapshots.
+var _joined_ms := 0
+
+
 func net_client_start(map_name: String, mode_name: String, roster: Array, my_peer: int) -> void:
 	_clear_match()
+	_joined_ms = Time.get_ticks_msec()
 	_net_client = true
 	mode = mode_name
 	score_player = 0
@@ -1834,7 +1964,7 @@ func net_client_start(map_name: String, mode_name: String, roster: Array, my_pee
 			ra.display_name = str(r["name"])
 			a = ra
 		a.net_id = int(r["id"])
-		a.eco_mode = mode == "Bomb"
+		a.eco_mode = _rounds()
 		_by_id[a.net_id] = a
 		actors.append(a)
 	if not hud.buy_pressed.is_connected(_on_buy_pressed):
@@ -1865,6 +1995,7 @@ func net_apply_snapshot(data: Dictionary) -> void:
 	_bomb_pos = data["bp"]
 	_bomb_site = str(data["bsite"])
 	_bomb_timer = float(data["bt"])
+	_client_hostages(data.get("hos", []))
 	for st: Array in data.get("stats", []):
 		var who: Actor = _by_id.get(int(st[0]))
 		if who != null:
@@ -1875,6 +2006,12 @@ func net_apply_snapshot(data: Dictionary) -> void:
 			continue
 		var flags: int = e[5]
 		if a == player:
+			# Joined mid-round: sit out (spectate) until the host respawns us.
+			if not bool(flags & 1) and player.alive and Time.get_ticks_msec() - _joined_ms < 3000:
+				player.alive = false
+				player.hp = 0
+				hud.set_hp(0, Actor.MAX_HP)
+				hud.show_center("YOU JOIN NEXT ROUND")
 			if player.frozen != bool(flags & 4):
 				player.set_frozen(bool(flags & 4))
 			player.busy = bool(flags & 8)
@@ -1933,6 +2070,13 @@ func net_on_event(kind: String, d: Dictionary) -> void:
 			player.apply_loadout(d["lo"], int(d["w"]))
 		"report":
 			hud.show_report(str(d["text"]), 6.0)
+		"replace":
+			var ra := a as RemoteActor
+			if ra != null:
+				ra.display_name = str(d["name"])
+				if ra._nameplate != null:
+					ra._nameplate.text = "%s\nPLAYER" % str(d["name"])
+			hud.chat("%s joined the match" % str(d["name"]), Color(0.6, 1.0, 0.7))
 		"feed":
 			hud.chat(str(d["text"]), Color(1.0, 0.85, 0.4))
 		"chat":
@@ -1960,7 +2104,7 @@ func net_on_event(kind: String, d: Dictionary) -> void:
 					victim.team != player.team, killer == player or victim == player)
 				if victim == player and killer != null and killer != player:
 					_killcam = killer
-					_killcam_t = 2.2 if mode != "Bomb" else 3.0
+					_killcam_t = 2.2 if not _rounds() else 3.0
 		"end":
 			var mine := int(d["sp"]) if player.team == 0 else int(d["sb"])
 			var theirs := int(d["sb"]) if player.team == 0 else int(d["sp"])
@@ -2009,6 +2153,30 @@ func _update_touch() -> void:
 		hud.set_mouse_hint(false)
 
 
+## Client: hostage bodies follow the host's snapshot (carried ones ride on the carrier's back).
+func _client_hostages(list: Array) -> void:
+	if mode != "Hostage":
+		return
+	while _hostages.size() < list.size():
+		var node := _make_hostage()
+		world.add_child(node)
+		_hostages.append({"node": node, "pos": Vector3.ZERO, "carrier": null, "rescued": false})
+	for i in list.size():
+		var e: Array = list[i]
+		var h: Dictionary = _hostages[i]
+		h["pos"] = e[0]
+		h["carrier"] = _by_id.get(int(e[1]))
+		h["rescued"] = bool(e[2])
+		var node: Node3D = h["node"]
+		node.visible = not bool(e[2])
+		var c: Actor = h["carrier"]
+		if c != null:
+			node.global_position = c.global_position + c.global_transform.basis.z * 0.55 + Vector3.UP * 0.35
+			node.rotation.y = c.rotation.y
+		else:
+			node.global_position = e[0]
+
+
 ## Client frame: send our state, keep the HUD in step with the host's snapshot.
 func _client_process(delta: float) -> void:
 	_update_touch()
@@ -2022,7 +2190,7 @@ func _client_process(delta: float) -> void:
 	# Score line and alive counters.
 	hud.set_score_text("BLUE %d  -  %d RED" % [score_player, score_bot])
 	var atk := int(_snap["atk"])
-	if mode == "Bomb":
+	if _rounds():
 		var side := "ATTACK" if atk == player.team else "DEFEND"
 		if _bomb_state == "planted":
 			hud.set_sub_text("%s   ·   BOMB PLANTED ON %s   ·   %s" % [side, _bomb_site, _fmt_time(_bomb_timer)], RED)
@@ -2036,7 +2204,7 @@ func _client_process(delta: float) -> void:
 	if mode != "Deathmatch":
 		hud.set_alive(_alive(0), _team_count(0), _alive(1), _team_count(1))
 	# Bomb: where it is, our own plant / defuse hints and progress.
-	if mode == "Bomb":
+	if _rounds():
 		if _bomb_node != null:
 			_bomb_node.visible = _bomb_state == "dropped" or _bomb_state == "planted"
 			_bomb_node.global_position = _bomb_pos
@@ -2057,6 +2225,20 @@ func _client_process(delta: float) -> void:
 			hud.set_progress("", -1.0)
 		if player.alive:
 			hud.set_objective(hint)
+	if mode == "Hostage" and player.alive:
+		var hint := ""
+		var atk_t := int(_snap["atk"])
+		for h: Dictionary in _hostages:
+			if bool(h["rescued"]):
+				continue
+			if h["carrier"] == player:
+				hint = "BRING THE HOSTAGE TO YOUR SPAWN"
+				break
+			if h["carrier"] == null and player.team == atk_t and player.global_position.distance_to(h["pos"]) < 2.0:
+				hint = "HOLD [E] TO PICK UP THE HOSTAGE"
+		if hint == "" and player.team != atk_t:
+			hint = "PROTECT THE HOSTAGES"
+		hud.set_objective(hint)
 	_update_radar(delta)
 	_update_spectator(delta)
 	_update_scoreboard()
@@ -2137,6 +2319,242 @@ func _end_knife_round(winner: int) -> void:
 	_update_score_hud()
 
 
+# --- Training -------------------------------------------------------------------------
+
+func _setup_training() -> void:
+	_train_kills = 0
+	_train_react_sum = 0.0
+	_train_clock = 0.0
+	_fired = 0
+	_hit = 0
+	for b: Bot in bots:
+		_place_target(b)
+
+
+func _place_target(b: Bot) -> void:
+	var p := Vector3(randf_range(-10.0, 50.0), 0.1, randf_range(-48.0, 48.0))
+	b.reset_actor(p, 0.0)
+	b.set_frozen(false)
+	b.dummy_moving = randf() < 0.5
+	b.armor = 0
+	_train_spawn_t[b] = _train_clock
+
+
+func _tick_training(_delta: float) -> void:
+	_train_clock += _delta
+	for a: Actor in _respawn.keys().duplicate():
+		var t: float = float(_respawn[a]) - _delta
+		if t <= 0.0:
+			_respawn.erase(a)
+			if a is Bot:
+				_place_target(a as Bot)
+		else:
+			_respawn[a] = t
+	# Unlimited ammo on the range.
+	if player != null:
+		for w: int in player._reserve.keys():
+			if w != Actor.W_KNIFE:
+				player._reserve[w] = Actor.DEFAULT_RESERVE[w]
+		player.reserve = int(player._reserve.get(player.weapon, player.reserve))
+
+
+# --- Hostage mode ----------------------------------------------------------------------
+
+func _setup_hostage_round() -> void:
+	_clear_hostages()
+	_bomb_state = "none"
+	_bomb_carrier = null
+	_clock = BOMB_ROUND_TIME
+	_round_t = 0.0
+	_pick_t.clear()
+	for site: String in ["A", "B"]:
+		var pos := _site_pos(site)
+		var node := _make_hostage()
+		world.add_child(node)
+		node.global_position = pos
+		_hostages.append({"node": node, "pos": pos, "carrier": null, "rescued": false})
+
+
+func _clear_hostages() -> void:
+	for h: Dictionary in _hostages:
+		if is_instance_valid(h["node"]):
+			(h["node"] as Node).queue_free()
+	_hostages.clear()
+	for a: Actor in actors:
+		a.speed_scale = 1.0
+
+
+## A hostage: the "Soldier" model without a gun, crouched until somebody carries it.
+func _make_hostage() -> Node3D:
+	var root := Node3D.new()
+	var model := (load(Bot.MODEL_DEFENDER) as PackedScene).instantiate() as Node3D
+	model.scale = Vector3.ONE * Bot.MODEL_SCALE * 0.95
+	model.rotation.y = PI
+	root.add_child(model)
+	for n: String in Bot.ALL_HAND_MESHES:
+		var m := model.find_child(n, true, false) as Node3D
+		if m != null:
+			m.visible = false
+	var ap := model.find_child("AnimationPlayer", true, false) as AnimationPlayer
+	if ap != null and ap.has_animation("CharacterArmature|Duck"):
+		ap.get_animation("CharacterArmature|Duck").loop_mode = Animation.LOOP_LINEAR
+		ap.play("CharacterArmature|Duck")
+	var tag := Label3D.new()
+	tag.text = "HOSTAGE"
+	tag.font_size = 44
+	tag.pixel_size = 0.004
+	tag.outline_size = 10
+	tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	tag.modulate = Color(0.45, 1.0, 0.55)
+	tag.position = Vector3(0.0, 2.1, 0.0)
+	root.add_child(tag)
+	return root
+
+
+func _rescue_zone() -> Vector3:
+	return current_map.get("spawn_a" if _team_on_side_a(_attack_team()) else "spawn_b", Vector3.ZERO)
+
+
+func _carrying(a: Actor) -> Dictionary:
+	for h: Dictionary in _hostages:
+		if h["carrier"] == a:
+			return h
+	return {}
+
+
+func _tick_hostage(delta: float) -> void:
+	if _knife_round:
+		_clock -= delta
+		if _clock <= 0.0:
+			var w := 0 if _alive(0) > _alive(1) else (1 if _alive(1) > _alive(0) else randi() % 2)
+			_round_end(w, "TIME RAN OUT")
+		return
+	_round_t += delta
+	_clock -= delta
+	var atk := _attack_team()
+	var zone := _rescue_zone()
+	var hint := ""
+	for h: Dictionary in _hostages:
+		if bool(h["rescued"]):
+			continue
+		var node: Node3D = h["node"]
+		var c: Actor = h["carrier"]
+		if c != null and (not is_instance_valid(c) or not c.alive):
+			# Carrier down: the hostage stays where it fell.
+			h["carrier"] = null
+			h["pos"] = c.global_position if is_instance_valid(c) else h["pos"]
+			if is_instance_valid(c):
+				c.speed_scale = 1.0
+			c = null
+		if c != null:
+			h["pos"] = c.global_position
+			node.global_position = c.global_position - c.global_transform.basis.z * -0.55 + Vector3.UP * 0.35
+			node.rotation.y = c.rotation.y
+			if Vector2(c.global_position.x - zone.x, c.global_position.z - zone.z).length() < RESCUE_RADIUS:
+				h["rescued"] = true
+				node.visible = false
+				c.speed_scale = 1.0
+				c.add_money(1000)
+				_callout(c, "Hostage rescued!", true)
+				_round_end(atk, "HOSTAGE RESCUED")
+				return
+			if c == player:
+				hint = "BRING THE HOSTAGE TO YOUR SPAWN  (%d m)" % int(c.global_position.distance_to(zone))
+			continue
+		node.global_position = h["pos"]
+		# Pick up: an attacker holds E next to it for a second.
+		for a: Actor in actors:
+			if not a.alive or a.team != atk or not _carrying(a).is_empty():
+				continue
+			var near := Vector2(a.global_position.x - (h["pos"] as Vector3).x, a.global_position.z - (h["pos"] as Vector3).z).length() < 1.9
+			if not near:
+				continue
+			if a == player:
+				hint = "HOLD [E] TO PICK UP THE HOSTAGE"
+			if a.wants_use():
+				_pick_t[a] = float(_pick_t.get(a, 0.0)) + delta
+				if a == player:
+					hud.set_progress("PICKING UP THE HOSTAGE", float(_pick_t[a]) / PICKUP_TIME)
+				if float(_pick_t[a]) >= PICKUP_TIME:
+					h["carrier"] = a
+					a.speed_scale = 0.8
+					_pick_t[a] = 0.0
+					_callout(a, "I have a hostage, cover me!", true)
+					if a == player:
+						hud.set_progress("", -1.0)
+			else:
+				_pick_t[a] = 0.0
+	if player != null and player.alive and player.team != atk and hint == "":
+		hint = "PROTECT THE HOSTAGES"
+	hud.set_objective(hint)
+	if hint.begins_with("BRING") or not hint.begins_with("HOLD"):
+		if not (player != null and _pick_t.get(player, 0.0) > 0.0):
+			hud.set_progress("", -1.0)
+	if _clock <= 0.0:
+		_round_end(1 - atk, "TIME RAN OUT")
+		return
+	_assign_t -= delta
+	if _assign_t <= 0.0:
+		_assign_t = 0.4
+		_assign_hostage_goals()
+		_apply_orders()
+
+
+## Bots: attackers fetch the nearest hostage and escort whoever carries one home;
+## defenders guard the hostages and hunt down a carrier.
+func _assign_hostage_goals() -> void:
+	var atk := _attack_team()
+	var zone := _rescue_zone()
+	var carrier: Actor = null
+	var target: Dictionary = {}
+	for h: Dictionary in _hostages:
+		if bool(h["rescued"]):
+			continue
+		if h["carrier"] != null:
+			carrier = h["carrier"]
+		elif target.is_empty():
+			target = h
+	var attackers: Array[Bot] = []
+	var defenders: Array[Bot] = []
+	for b: Bot in bots:
+		if b.alive:
+			(attackers if b.team == atk else defenders).append(b)
+	var fetcher: Bot = null
+	if carrier == null and not target.is_empty():
+		var best := INF
+		for b: Bot in attackers:
+			var d := b.global_position.distance_to(target["pos"])
+			if d < best:
+				best = d
+				fetcher = b
+	for i in attackers.size():
+		var b := attackers[i]
+		var off := Vector3(cos(float(i) * 2.1), 0.0, sin(float(i) * 2.1)) * 2.5
+		b.on_route = false
+		if b == carrier:
+			b.goal = zone
+			b.goal_action = ""
+		elif carrier != null:
+			b.goal = carrier.global_position + off
+			b.goal_action = "hold"
+		elif b == fetcher:
+			b.goal = target["pos"]
+			b.goal_action = "plant"     # "plant" = hold E at the goal
+		elif not target.is_empty():
+			b.goal = (target["pos"] as Vector3) + off * 2.0
+			b.goal_action = "hold"
+	var spots: Array = current_map.get("defend_spots", [])
+	for i in defenders.size():
+		var b := defenders[i]
+		b.on_route = false
+		if carrier != null and i < 4:
+			b.goal = carrier.global_position
+			b.goal_action = ""
+		elif not spots.is_empty():
+			b.goal = spots[i % spots.size()]
+			b.goal_action = "hold"
+
+
 ## Every team gets an entry fragger, an AWPer, a support player and a lurker.
 func _assign_roles() -> void:
 	if mode == "Deathmatch" or mode == "Duel":
@@ -2176,7 +2594,7 @@ func radio(cmd: int, sender: Actor, look_point: Vector3 = Vector3.INF) -> void:
 		return x.global_position.distance_to(sender.global_position) < y.global_position.distance_to(sender.global_position))
 	match cmd:
 		0:
-			if mode == "Bomb" and sender.team == _attack_team():
+			if _rounds() and sender.team == _attack_team():
 				_execute = true
 				_round_t = maxf(_round_t, 31.0)
 			for b: Bot in mates:
@@ -2246,7 +2664,7 @@ func _apply_orders() -> void:
 ## Where on the map a position is, for callouts ("" if nowhere special).
 func _zone_name(pos: Vector3) -> String:
 	var zones := {}
-	if mode == "Bomb":
+	if _rounds():
 		zones["A"] = _site_pos("A")
 		zones["B"] = _site_pos("B")
 	zones["mid"] = current_map.get("mid", Vector3.ZERO)
@@ -2311,7 +2729,7 @@ func _round_mvp(winner: int) -> void:
 		_stat(best)["mvp"] += 1
 		hud.announce("MVP: %s" % _actor_name(best).to_upper(), Color(1.0, 0.85, 0.3))
 		if net.is_host:
-			net.event("feed", {"text": "★ MVP: %s (%d kills)" % [best.display_name, best_k]})
+			net.event("feed", {"text": "MVP: %s (%d kills)" % [best.display_name, best_k]})
 	if player != null and player.alive:
 		var dmg := 0
 		for v in (_dmg_round.get(player, {}) as Dictionary).values():
@@ -2475,7 +2893,7 @@ func can_buy_now() -> bool:
 		return false
 	if state != State.COUNTDOWN and state != State.PLAYING:
 		return false
-	return mode != "Bomb" or _buy_t > 0.0
+	return not _rounds() or _buy_t > 0.0
 
 
 ## B: open / close the buy menu (mouse is freed while it is open).
@@ -2496,13 +2914,13 @@ func _on_buy_pressed(item: String) -> void:
 	if _net_client:
 		net.c_buy.rpc_id(1, item)
 		return
-	if player.buy(item, mode != "Bomb"):
+	if player.buy(item, not _rounds()):
 		Sounds.play("reload", 0.1, -6.0)
 	_refresh_buy()
 
 
 func _refresh_buy() -> void:
-	var free := mode != "Bomb"
+	var free := not _rounds()
 	var st := {}
 	for g: Array in HudScript.BUY_GROUPS:
 		for it: Array in g[1]:
@@ -2526,9 +2944,9 @@ func _tick_buy(delta: float) -> void:
 		else:
 			_refresh_buy()
 	var drop_hint := _drop_hint()
-	if mode == "Bomb" and can:
+	if _rounds() and can:
 		hud.set_buy_hint("BUY TIME  %d s   ·   press B" % ceili(_buy_t))
-	elif mode != "Bomb" and can and state == State.COUNTDOWN:
+	elif not _rounds() and can and state == State.COUNTDOWN:
 		hud.set_buy_hint("press B to pick your weapons")
 	elif drop_hint != "":
 		hud.set_buy_hint(drop_hint)
@@ -2546,7 +2964,7 @@ func _tick_buy(delta: float) -> void:
 		active = 3
 	elif Actor.SECONDARIES.has(p.weapon):
 		active = 1
-	hud.set_loadout(names, active, p.money, mode == "Bomb")
+	hud.set_loadout(names, active, p.money, _rounds())
 
 
 ## Execute: two attackers flash the site, one smokes off the defenders' side.
@@ -2587,7 +3005,7 @@ func _next_waypoint(b: Bot, i: int, routes: Array) -> Vector3:
 func _update_spectator(delta: float) -> void:
 	if _tick_killcam(delta):
 		return
-	if mode != "Bomb" or player == null or player.alive:
+	if not _rounds() or player == null or player.alive:
 		if _spectating != null:
 			_stop_spectating()
 		return

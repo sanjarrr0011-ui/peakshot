@@ -195,6 +195,7 @@ var cosmetic := false       # client copy: shots/grenades draw effects but never
 var nade_sel := 0
 var money := START_MONEY
 var armor := 0               # kevlar points (0-100)
+var speed_scale := 1.0       # e.g. 0.8 while carrying a hostage
 var helmet := false
 signal dropped_weapon(w: int, mag: int, reserve: int, pos: Vector3)
 var eco_mode := false       # Bomb mode: spawn with knife + pistol and buy the rest
@@ -532,7 +533,7 @@ func _move(delta: float) -> void:
 		_head.position.y = lerpf(_head.position.y, target_head_y, clampf(delta * 14.0, 0.0, 1.0))
 
 	var wish := _wish_direction()
-	var current_speed_mult := _speed_mult()
+	var current_speed_mult := _speed_mult() * speed_scale
 	if _tag_t > 0.0:
 		_tag_t -= delta
 		current_speed_mult *= TAG_SPEED

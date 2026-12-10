@@ -35,18 +35,22 @@ var _chip: Control
 var _chip_name: Label
 var _chip_rank: Label
 
-const MODE_LABELS := {"Duel": "DUEL", "Team DM": "TEAM DM", "Bomb": "BOMB", "Deathmatch": "WARMUP"}
+const MODE_LABELS := {"Duel": "DUEL", "Team DM": "TEAM DM", "Bomb": "BOMB", "Hostage": "HOSTAGE", "Deathmatch": "WARMUP", "Training": "AIM"}
 const MODE_COLORS := {
 	"Duel": Color(0.30, 0.90, 1.00),
 	"Team DM": Color(0.55, 0.65, 1.00),
 	"Bomb": Color(1.00, 0.60, 0.20),
 	"Deathmatch": Color(0.95, 0.40, 0.80),
+	"Hostage": Color(0.45, 0.95, 0.55),
+	"Training": Color(0.95, 0.95, 0.45),
 }
 const MODE_DESC := {
 	"Duel": "1v1 against a ranked rival. First to 3 rounds.",
 	"Team DM": "5v5: you + 4 bots vs 5 bots. Respawns. First team to 40 kills (5 min).",
 	"Bomb": "5v5 rounds with buying. Attack: plant on A or B (hold E). Defend: defuse it (hold E). Sides swap after 6, first to 7.",
 	"Deathmatch": "Warm-up: everyone for themselves, instant respawn, any gun free (B). 10 min or first to 30 kills.",
+	"Hostage": "5v5 rounds. Attackers carry a hostage (hold E) back to their spawn. Defenders guard them.",
+	"Training": "Aim range: targets pop up anywhere, some move. Reaction time, accuracy, kills / min. ESC to quit.",
 }
 
 var _map_cards: Dictionary = {}
@@ -395,14 +399,14 @@ func _build_play_page() -> void:
 		var mode_name: String = Meta.MODES[i]
 		var mb := Button.new()
 		mb.text = MODE_LABELS[mode_name]
-		mb.position = Vector2(956 + i * 68, 102)
-		mb.size = Vector2(64, 40)
+		mb.position = Vector2(956 + (i % 3) * 92, 100 + floori(i / 3.0) * 38)
+		mb.size = Vector2(88, 34)
 		mb.add_theme_font_size_override("font_size", 12)
 		mb.focus_mode = Control.FOCUS_NONE
 		mb.pressed.connect(_on_mode_pressed.bind(mode_name))
 		page.add_child(mb)
 		_mode_buttons[mode_name] = mb
-	_info_desc = _label(page, Vector2(956, 148), Vector2(270, 80), "", 13, DIM)
+	_info_desc = _label(page, Vector2(956, 176), Vector2(270, 58), "", 12, DIM)
 	_info_desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_info_desc.vertical_alignment = VERTICAL_ALIGNMENT_TOP
 	_label(page, Vector2(956, 236), Vector2(270, 22), "BOT DIFFICULTY", 14, DIM)
@@ -693,13 +697,6 @@ func _net() -> Node:
 ## HOST a game (friends join with your IP) or JOIN a friend's game. The host then
 ## picks map + mode and presses PLAY for everyone. Bots fill the empty slots.
 func _build_online_panel(page: Control) -> void:
-	if OS.has_feature("web"):
-		# Browsers cannot open ENet connections: the web build plays against bots.
-		var note := _panel(page, Vector2(40, 336), Vector2(470, 120))
-		_label(note, Vector2(16, 10), Vector2(440, 26), "BROWSER VERSION", 17, CYAN)
-		var l := _label(note, Vector2(16, 40), Vector2(440, 70), "Play against bots here. Online matches with friends work in the desktop version (Godot).", 14, TEXT)
-		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		return
 	var box := _panel(page, Vector2(40, 336), Vector2(470, 326))
 	_label(box, Vector2(16, 8), Vector2(440, 26), "ONLINE  ·  play with friends", 17, CYAN)
 	_label(box, Vector2(16, 42), Vector2(90, 30), "Name", 14, DIM)
@@ -710,16 +707,16 @@ func _build_online_panel(page: Control) -> void:
 	_net_name.max_length = 16
 	box.add_child(_net_name)
 	_button(box, Vector2(320, 40), Vector2(134, 34), "HOST", 16, CYAN, _on_host)
-	_label(box, Vector2(16, 86), Vector2(90, 30), "Host IP", 14, DIM)
+	_label(box, Vector2(16, 86), Vector2(90, 30), "Room code" if OS.has_feature("web") else "Host IP", 14, DIM)
 	_net_ip = LineEdit.new()
 	_net_ip.position = Vector2(110, 84)
 	_net_ip.size = Vector2(200, 34)
-	_net_ip.placeholder_text = "192.168.1.5"
+	_net_ip.placeholder_text = "1234" if OS.has_feature("web") else "192.168.1.5"
 	box.add_child(_net_ip)
 	_button(box, Vector2(320, 84), Vector2(134, 34), "JOIN", 16, Color(0.45, 1.0, 0.5), _on_join)
 	_net_side = _button(box, Vector2(16, 128), Vector2(300, 32), "Friends: ENEMY team", 14, Color(1.0, 0.55, 0.4), _on_side)
 	_button(box, Vector2(320, 128), Vector2(134, 32), "LEAVE", 14, Color(0.7, 0.7, 0.75), _on_leave)
-	_net_status = _label(box, Vector2(16, 166), Vector2(440, 50), "Same Wi-Fi: HOST on one computer, JOIN with its IP on the other.", 13, TEXT)
+	_net_status = _label(box, Vector2(16, 166), Vector2(440, 50), "Browser: HOST gives a 4-digit room code, friends JOIN with it." if OS.has_feature("web") else "Same Wi-Fi: HOST on one computer, JOIN with its IP on the other.", 13, TEXT)
 	_net_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_net_status.vertical_alignment = VERTICAL_ALIGNMENT_TOP
 	_net_lobby = _label(box, Vector2(16, 218), Vector2(440, 100), "", 14, DIM)
@@ -730,7 +727,7 @@ func _build_online_panel(page: Control) -> void:
 func _on_host() -> void:
 	_click_sound()
 	var net := _net()
-	_net_status.text = net.host_game(_net_name.text.strip_edges())
+	_net_status.text = net.host_web(_net_name.text.strip_edges()) if net.web() else net.host_game(_net_name.text.strip_edges())
 	_refresh_lobby()
 
 
@@ -738,9 +735,9 @@ func _on_join() -> void:
 	_click_sound()
 	var ip := _net_ip.text.strip_edges()
 	if ip == "":
-		_net_status.text = "Type the host's IP address first."
+		_net_status.text = "Type the room code first." if OS.has_feature("web") else "Type the host's IP address first."
 		return
-	_net_status.text = _net().join_game(ip, _net_name.text.strip_edges())
+	_net_status.text = _net().join_web(ip, _net_name.text.strip_edges()) if _net().web() else _net().join_game(ip, _net_name.text.strip_edges())
 
 
 func _on_leave() -> void:
@@ -765,7 +762,7 @@ func _refresh_lobby() -> void:
 		return
 	var names := []
 	for id: int in net.lobby.keys():
-		names.append(("★ " if id == 1 else "• ") + str(net.lobby[id]))
+		names.append(("[HOST] " if id == 1 else "- ") + str(net.lobby[id]))
 	_net_lobby.text = "In the lobby (%d):  %s\n%s" % [names.size(), "   ".join(names),
 		"Pick map + mode, then PLAY." if net.is_host else "Waiting for the host to press PLAY."]
 

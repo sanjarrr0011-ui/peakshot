@@ -43,6 +43,9 @@ signal spotted(enemy: Actor)    # first sight of an enemy after a while (team ca
 ##   lurker  - attacks alone from the other side of the map (flanks, makes noise)
 ##   rifler  - the solid all-rounder
 var role := "rifler"
+var dummy := false            # aim-training target: never shoots, may strafe
+var dummy_moving := false
+var _dummy_phase := 0.0
 ## Places where team-mates were killed from: pre-aimed when walking near them.
 ## Shared per team: team id -> Array[Vector3]. Learned during the match.
 static var danger: Dictionary = {}
@@ -499,6 +502,9 @@ func _think(delta: float) -> void:
 		_crouch = false
 		return
 
+	if dummy:
+		_dummy_think(delta)
+		return
 	_perceive()
 	_maybe_throw()
 
@@ -603,6 +609,19 @@ func _clear_line(from: Vector3, to: Vector3) -> bool:
 	if Nade.sight_blocked(from, to):
 		return false
 	return get_world_3d().direct_space_state.intersect_ray(q).is_empty()
+
+
+func _dummy_think(_delta: float) -> void:
+	_fire = false
+	_crouch = false
+	var foes := _enemies()
+	if not foes.is_empty():
+		var to := foes[0].global_position - global_position
+		_aim_point = foes[0].global_position + Vector3.UP * 1.4
+		rotation.y = atan2(-to.x, -to.z)
+	if dummy_moving:
+		_dummy_phase += _delta * 1.6
+		_move_vec = Vector2(sin(_dummy_phase), 0.0)
 
 
 ## Grenade use: HE / flash at an enemy we heard or just lost sight of; attackers
